@@ -503,7 +503,7 @@ mod tests {
         let sample = tmp.join("analysis_sample.mp4");
 
         // Create a 3.0s video with:
-        // - Visual scene cut at 1.5s (red -> blue)
+        // - Visual scene cut at 1.5s (black -> white for unambiguous luma delta across FFmpeg builds)
         // - Audio: 0.7s tone (440Hz), 1.0s complete silence, 1.3s tone (880Hz)
         let status = ProcessCommand::new("ffmpeg")
             .args([
@@ -511,11 +511,11 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=c=red:s=320x180:d=1.5:r=24",
+                "color=c=black:s=320x180:d=1.5:r=24",
                 "-f",
                 "lavfi",
                 "-i",
-                "color=c=blue:s=320x180:d=1.5:r=24",
+                "color=c=white:s=320x180:d=1.5:r=24",
                 "-f",
                 "lavfi",
                 "-i",
