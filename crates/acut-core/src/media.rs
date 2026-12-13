@@ -56,6 +56,18 @@ fn parse_fraction(s: &str) -> Option<f64> {
     }
 }
 
+fn is_audio_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "mp3" | "m4a" | "aac" | "wav" | "ogg" | "opus" | "flac" | "wma"
+    )
+}
+
 fn is_image_extension(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -118,6 +130,13 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let image_ext = is_image_extension(path_ref);
+    let audio_ext = is_audio_extension(path_ref);
+    let video_is_cover_art = audio_stream.is_some()
+        && video_stream
+            .and_then(|s| s.codec_name.as_deref())
+            .map(|c| matches!(c, "mjpeg" | "png" | "webp" | "bmp"))
+            .unwrap_or(false);
+
     let kind = if image_ext
         || (ext_lower == "gif" && raw_dur < 0.12)
         || video_stream
@@ -128,28 +147,35 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
             && raw_dur < 0.1
     {
         MediaKind::Image
+    } else if audio_ext || video_is_cover_art {
+        MediaKind::Audio
     } else if video_stream.is_some() {
         MediaKind::Video
     } else {
         MediaKind::Audio
     };
 
+    let (width, height, fps) = if kind == MediaKind::Audio {
+        (0, 0, 30.0)
+    } else {
+        let w = video_stream.and_then(|s| s.width).unwrap_or(0);
+        let h = video_stream.and_then(|s| s.height).unwrap_or(0);
+        let f = video_stream
+            .and_then(|s| {
+                s.avg_frame_rate
+                    .as_deref()
+                    .and_then(parse_fraction)
+                    .or_else(|| s.r_frame_rate.as_deref().and_then(parse_fraction))
+            })
+            .unwrap_or(30.0)
+            .clamp(1.0, 240.0);
+        (w, h, f)
+    };
+
     let duration_sec = match kind {
         MediaKind::Image => 4.0,
         _ => format_dur.or(stream_dur).unwrap_or(5.0).max(0.1),
     };
-
-    let width = video_stream.and_then(|s| s.width).unwrap_or(0);
-    let height = video_stream.and_then(|s| s.height).unwrap_or(0);
-    let fps = video_stream
-        .and_then(|s| {
-            s.avg_frame_rate
-                .as_deref()
-                .and_then(parse_fraction)
-                .or_else(|| s.r_frame_rate.as_deref().and_then(parse_fraction))
-        })
-        .unwrap_or(30.0)
-        .clamp(1.0, 240.0);
 
     let name = path_ref
         .file_name()

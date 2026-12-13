@@ -30,12 +30,16 @@ export default function App() {
   const saveProject = useStudioStore((s) => s.saveProject);
   const openProject = useStudioStore((s) => s.openProject);
   const splitSelectedAtPlayhead = useStudioStore((s) => s.splitSelectedAtPlayhead);
+  const setLiveAiProgress = useStudioStore((s) => s.setLiveAiProgress);
   const setShowShortcutsModal = useStudioStore((s) => s.setShowShortcutsModal);
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compositorRef = useRef<WebGLCompositor | null>(null);
+  const inspectCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const inspectCompRef = useRef<WebGLCompositor | null>(null);
   const mediaPoolRef = useRef<MediaPool | null>(null);
   const scrubCommitTimerRef = useRef<number | null>(null);
+  const pendingRenderRafRef = useRef<number | null>(null);
   const isScrubbingRef = useRef(false);
   const lastCommittedPlayheadRef = useRef(0);
 
@@ -60,6 +64,13 @@ export default function App() {
     return () => {
       pool.dispose();
       mediaPoolRef.current = null;
+      inspectCompRef.current?.dispose();
+      inspectCompRef.current = null;
+      inspectCanvasRef.current = null;
+      if (pendingRenderRafRef.current) {
+        cancelAnimationFrame(pendingRenderRafRef.current);
+        pendingRenderRafRef.current = null;
+      }
     };
   }, [renderPreviewNow]);
 
@@ -103,14 +114,20 @@ export default function App() {
     const aspect = st.settings.width / Math.max(1, st.settings.height);
     const w = Math.max(160, Math.min(req.max_width || 960, st.settings.width));
     const h = Math.max(90, Math.round(w / aspect));
-    const offscreen = document.createElement("canvas");
-    offscreen.width = w;
-    offscreen.height = h;
-    let comp: WebGLCompositor | null = null;
     try {
-      comp = new WebGLCompositor(offscreen);
+      if (!inspectCanvasRef.current) {
+        inspectCanvasRef.current = document.createElement("canvas");
+      }
+      const offscreen = inspectCanvasRef.current;
+      offscreen.width = w;
+      offscreen.height = h;
+      if (!inspectCompRef.current) {
+        inspectCompRef.current = new WebGLCompositor(offscreen);
+      }
+      const comp = inspectCompRef.current;
       comp.resize(w, h);
       await comp.preloadLutsForState(st);
+      await new Promise((r) => setTimeout(r, 0));
       await pool.seekExactForExport(st, req.time_sec);
       comp.renderFrame(st, req.time_sec, pool, { forExport: true });
       const dataUrl = offscreen.toDataURL("image/jpeg", 0.86);
@@ -122,8 +139,6 @@ export default function App() {
         null,
         err instanceof Error ? err.message : String(err),
       );
-    } finally {
-      comp?.dispose();
     }
   }, []);
 
@@ -144,17 +159,28 @@ export default function App() {
         }
       },
       handleCaptureFrameRequest,
+      setLiveAiProgress,
     );
     return unsub;
-  }, [hydrate, setEnvelope, setLocalPlayhead, handleCaptureFrameRequest]);
+  }, [hydrate, setEnvelope, setLocalPlayhead, handleCaptureFrameRequest, setLiveAiProgress]);
 
-  // Sync decoders & re-render preview whenever state or playhead changes
+  // Sync decoders & coalesce preview render via rAF so rapid AI edits never freeze the cursor
   useEffect(() => {
     const st = envelope?.state;
     const pool = mediaPoolRef.current;
     if (!st || !pool) return;
-    pool.syncForPreview(st, localPlayhead, isPlaying);
-    renderPreviewNow(localPlayhead);
+    if (isPlaying) return;
+    if (pendingRenderRafRef.current) {
+      cancelAnimationFrame(pendingRenderRafRef.current);
+    }
+    pendingRenderRafRef.current = requestAnimationFrame(() => {
+      pendingRenderRafRef.current = null;
+      const latest = useStudioStore.getState();
+      const latestSt = latest.envelope?.state;
+      if (!latestSt || !mediaPoolRef.current) return;
+      mediaPoolRef.current.syncForPreview(latestSt, latest.localPlayhead, false);
+      renderPreviewNow(latest.localPlayhead);
+    });
   }, [envelope, localPlayhead, isPlaying, renderPreviewNow]);
 
   const totalDuration = useMemo(() => {

@@ -122,14 +122,19 @@ fn main() {
             let app_handle = app.handle().clone();
 
             let bound_port = tauri::async_runtime::block_on(async move {
-                match start_server(rt_for_server.clone(), DEFAULT_PORT).await {
-                    Ok(addr) => addr.port(),
-                    Err(_) => start_server(rt_for_server, 0)
-                        .await
-                        .map(|a| a.port())
-                        .unwrap_or(DEFAULT_PORT),
-                }
-            });
+                start_server(rt_for_server, DEFAULT_PORT)
+                    .await
+                    .map(|addr| addr.port())
+                    .map_err(|err| {
+                        std::io::Error::new(
+                            err.kind(),
+                            format!(
+                                "Cadence MCP server could not bind to 127.0.0.1:{}: {}",
+                                DEFAULT_PORT, err
+                            ),
+                        )
+                    })
+            })?;
 
             tauri::async_runtime::spawn(async move {
                 let mut rx = rt_for_events.subscribe();
@@ -172,6 +177,26 @@ fn main() {
                                     "request_id": request_id,
                                     "time_sec": time_sec,
                                     "max_width": max_width
+                                }),
+                            );
+                        }
+                        EngineEvent::AiProgress {
+                            phase,
+                            message,
+                            tool,
+                            ok,
+                            target_sec,
+                            target_clip_id,
+                        } => {
+                            let _ = app_handle.emit(
+                                "acut://ai-progress",
+                                serde_json::json!({
+                                    "phase": phase,
+                                    "message": message,
+                                    "tool": tool,
+                                    "ok": ok,
+                                    "target_sec": target_sec,
+                                    "target_clip_id": target_clip_id
                                 }),
                             );
                         }

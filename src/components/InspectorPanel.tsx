@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import {
   Aperture,
   ArrowCounterClockwise,
@@ -70,6 +70,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
   const setInspectorMode = useStudioStore((s) => s.setInspectorMode);
   const mediaTab = useStudioStore((s) => s.mediaInspectorTab);
   const setMediaTab = useStudioStore((s) => s.setMediaInspectorTab);
+  const chatSending = useStudioStore((s) => s.chatSending);
   const beatMarkers = useStudioStore((s) => s.beatMarkers);
   const setBeatMarkers = useStudioStore((s) => s.setBeatMarkers);
   const lastBpm = useStudioStore((s) => s.lastBpm);
@@ -80,10 +81,42 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
   const runSplitOnScenes = useStudioStore((s) => s.runSplitOnScenes);
   const runDetectBeats = useStudioStore((s) => s.runDetectBeats);
 
+  const selectedClipId = envelope?.state.selected_clip_id ?? null;
+  const selectedClip =
+    selectedClipId && envelope
+      ? envelope.state.clips.find((c) => c.id === selectedClipId) ?? null
+      : null;
+  const selectedAsset =
+    selectedClip && selectedClip.kind.type === "media" && envelope
+      ? envelope.state.assets.find(
+          (a) => a.id === (selectedClip.kind as { type: "media"; asset_id: string }).asset_id,
+        ) ?? null
+      : null;
+  const selectedTrack =
+    selectedClip && envelope
+      ? envelope.state.tracks.find((t) => t.id === selectedClip.track_id) ?? null
+      : null;
+  const isPureAudioClip =
+    selectedClip?.kind.type === "media" &&
+    (selectedAsset?.kind === "audio" || selectedTrack?.kind === "audio");
+
+  const prevSelectedIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (selectedClipId === prevSelectedIdRef.current) return;
+    prevSelectedIdRef.current = selectedClipId;
+    if (!selectedClip) return;
+
+    if (!chatSending) {
+      setInspectorMode("inspector");
+    }
+    if (isPureAudioClip) {
+      setMediaTab("audio");
+    } else if (selectedClip.kind.type === "media" && mediaTab === "audio") {
+      setMediaTab("transform");
+    }
+  }, [selectedClipId, selectedClip, isPureAudioClip, chatSending, mediaTab, setInspectorMode, setMediaTab]);
+
   if (!envelope) return null;
-  const selectedClip = envelope.state.selected_clip_id
-    ? envelope.state.clips.find((c) => c.id === envelope.state.selected_clip_id) ?? null
-    : null;
 
   const updateTransform = (patch: Partial<Transform>) => {
     if (!selectedClip) return;
@@ -1019,11 +1052,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
     { id: "audio", label: "Audio", icon: <SpeakerHigh size={12} /> },
   ];
 
-  const selectedAsset =
-    selectedClip && selectedClip.kind.type === "media"
-      ? envelope.state.assets.find((a) => a.id === (selectedClip.kind as { asset_id: string }).asset_id) ?? null
-      : null;
-
   return (
     <aside className="w-[344px] shrink-0 bg-[var(--bg-surface)] border-l border-[var(--border-subtle)] flex flex-col min-h-0 select-none">
       {/* Top 3-Tab Strip: Inspector | AI Chat | Log */}
@@ -1137,7 +1165,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
                 </button>
               </div>
 
-              {selectedClip.kind.type === "media" && (
+              {selectedClip.kind.type === "media" && isPureAudioClip && renderAudioAndSpeed(selectedClip)}
+
+              {selectedClip.kind.type === "media" && !isPureAudioClip && (
                 <>
                   <div className="grid grid-cols-5 gap-1 bg-[var(--bg-base)] p-1 rounded-[10px] border border-[var(--border-subtle)]">
                     {mediaTabs.map((t) => {

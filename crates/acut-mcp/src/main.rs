@@ -3,10 +3,13 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let server_url = std::env::var("ACUT_SERVER_URL")
-        .unwrap_or_else(|_| format!("http://127.0.0.1:{}/mcp", DEFAULT_PORT));
+    let configured_server_url = std::env::var("ACUT_SERVER_URL").ok();
+    let server_url = configured_server_url
+        .clone()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", DEFAULT_PORT));
+    let live_server_required = configured_server_url.is_some();
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(5))
         .build()?;
 
     // Fallback in-process headless runtime when the desktop GUI is not open
@@ -42,11 +45,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if is_notification || resp.status() == reqwest::StatusCode::ACCEPTED {
                     None
                 } else {
-                    resp.json::<JsonRpcResponse>().await.ok()
+                    Some(
+                        resp.json::<JsonRpcResponse>()
+                            .await
+                            .unwrap_or_else(|err| {
+                                JsonRpcResponse::err(
+                                    req.id.clone(),
+                                    -32001,
+                                    format!("Cadence MCP returned invalid JSON-RPC: {}", err),
+                                )
+                            }),
+                    )
                 }
             }
-            _ => {
-                // Desktop app is not running -> execute cleanly against headless runtime
+            Err(err) if live_server_required => {
+                Some(JsonRpcResponse::err(
+                    req.id.clone(),
+                    -32001,
+                    format!("Cadence live MCP endpoint unavailable at {}: {}", server_url, err),
+                ))
+            }
+            Ok(resp) => {
+                if live_server_required {
+                    Some(JsonRpcResponse::err(
+                        req.id.clone(),
+                        -32001,
+                        format!("Cadence MCP endpoint returned HTTP {}", resp.status()),
+                    ))
+                } else {
+                    handle_mcp_request(&headless_runtime, req).await
+                }
+            }
+            Err(_) => {
+                // No explicit server was configured: execute cleanly against headless runtime.
                 handle_mcp_request(&headless_runtime, req).await
             }
         };

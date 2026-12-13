@@ -43,6 +43,12 @@ export async function runUnifiedExport(
   const compositor = new WebGLCompositor(offscreen);
   compositor.resize(started.width, started.height);
 
+  const frameByteSize = started.width * started.height * 4;
+  // Batch up to ~32MB of RGBA frames per HTTP POST to cut roundtrip overhead 4x-8x
+  const batchFrames = Math.max(1, Math.min(12, Math.floor((32 * 1024 * 1024) / frameByteSize)));
+  const batchBuffer = new Uint8Array(batchFrames * frameByteSize);
+  let buffered = 0;
+
   const t0 = performance.now();
   try {
     await compositor.preloadLutsForState(state);
@@ -57,7 +63,19 @@ export async function runUnifiedExport(
       await mediaPool.seekExactForExport(state, timeSec);
       compositor.renderFrame(state, timeSec, mediaPool, { forExport: true });
       const rgba = compositor.readRgbaFrame();
-      await sendExportFrame(started.job_id, rgba);
+      batchBuffer.set(rgba, buffered * frameByteSize);
+      buffered++;
+
+      if (buffered === batchFrames || frame === started.total_frames - 1) {
+        const chunk =
+          buffered === batchFrames
+            ? batchBuffer
+            : batchBuffer.subarray(0, buffered * frameByteSize);
+        await sendExportFrame(started.job_id, chunk);
+        buffered = 0;
+        // Brief yield per batch keeps UI & Cancel button responsive
+        await new Promise((r) => setTimeout(r, 0));
+      }
 
       onProgress({
         frame: frame + 1,

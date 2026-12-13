@@ -112,6 +112,60 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn extract_tool_target(rt: &AppRuntime, args: &Value) -> (Option<f64>, Option<String>) {
+    let clip_id = args
+        .get("clip_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let explicit_sec = args
+        .get("at_sec")
+        .or_else(|| args.get("time_sec"))
+        .or_else(|| args.get("start_sec"))
+        .or_else(|| args.get("sec"))
+        .and_then(|v| v.as_f64());
+
+    let sec = explicit_sec.or_else(|| {
+        let cid = clip_id.as_deref()?;
+        rt.snapshot()
+            .state
+            .clip_by_id(cid)
+            .map(|c| c.start_sec + c.duration_sec * 0.5)
+    });
+    (sec, clip_id)
+}
+
+async fn run_tool_with_progress(
+    rt: &AppRuntime,
+    turn_actor: Actor,
+    name: &str,
+    args: Value,
+) -> (bool, String, String, Option<String>) {
+    let (target_sec, target_clip_id) = extract_tool_target(rt, &args);
+    rt.emit_ai_progress(
+        "tool_start",
+        format!("Running {}...", name),
+        Some(name),
+        None,
+        target_sec,
+        target_clip_id.as_deref(),
+    );
+    let result = execute_mcp_tool_as(rt, turn_actor, name, args).await;
+    let (ok, model_text, ui_summary, maybe_img) = summarize_tool_result(&result);
+    rt.emit_ai_progress(
+        "tool_done",
+        if ui_summary.is_empty() {
+            format!("Finished {}", name)
+        } else {
+            ui_summary.clone()
+        },
+        Some(name),
+        Some(ok),
+        target_sec,
+        target_clip_id.as_deref(),
+    );
+    (ok, model_text, ui_summary, maybe_img)
+}
+
 fn summarize_tool_result(val: &Value) -> (bool, String, String, Option<String>) {
     let is_err = val.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut text_parts = Vec::new();
@@ -152,14 +206,19 @@ pub async fn run_ai_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiChatRe
         client: Some(format!("ai_turn:{}", Uuid::new_v4().simple())),
     };
 
-    match provider.as_str() {
+    let res = match provider.as_str() {
         "gemini" => run_gemini_chat(rt, req, turn_actor).await,
         "anthropic" | "claude" => run_anthropic_chat(rt, req, turn_actor).await,
         "openai" | "openrouter" | "ollama" | "custom" | "openai_compatible" => {
             run_openai_compatible_chat(rt, req, turn_actor).await
         }
         other => Err(format!("Unsupported AI provider: {}", other)),
+    };
+    match &res {
+        Ok(_) => rt.emit_ai_progress("done", "Done", None, Some(true), None, None),
+        Err(e) => rt.emit_ai_progress("error", e.clone(), None, Some(false), None, None),
     }
+    res
 }
 
 async fn run_openai_compatible_chat(
@@ -206,7 +265,19 @@ async fn run_openai_compatible_chat(
 
     let mut tool_events = Vec::new();
 
-    for _round in 0..8 {
+    for round in 0..8 {
+        rt.emit_ai_progress(
+            "thinking",
+            if round == 0 {
+                "Thinking...".to_string()
+            } else {
+                format!("Reviewing edits (step {})...", round + 1)
+            },
+            None,
+            None,
+            None,
+            None,
+        );
         let mut builder = client
             .post(&endpoint)
             .header("Content-Type", "application/json");
@@ -276,8 +347,8 @@ async fn run_openai_compatible_chat(
                 .unwrap_or("{}");
             let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
 
-            let result = execute_mcp_tool_as(rt, turn_actor.clone(), name, args).await;
-            let (ok, model_text, ui_summary, maybe_img) = summarize_tool_result(&result);
+            let (ok, model_text, ui_summary, maybe_img) =
+                run_tool_with_progress(rt, turn_actor.clone(), name, args).await;
             tool_events.push(AiToolEvent {
                 tool: name.to_string(),
                 ok,
@@ -361,7 +432,19 @@ async fn run_gemini_chat(
     let mut tool_events = Vec::new();
     let system_prompt = build_system_prompt(rt);
 
-    for _round in 0..8 {
+    for round in 0..8 {
+        rt.emit_ai_progress(
+            "thinking",
+            if round == 0 {
+                "Thinking...".to_string()
+            } else {
+                format!("Reviewing edits (step {})...", round + 1)
+            },
+            None,
+            None,
+            None,
+            None,
+        );
         let body = json!({
             "system_instruction": { "parts": [{ "text": system_prompt }] },
             "contents": contents,
@@ -422,8 +505,8 @@ async fn run_gemini_chat(
         for fc in fn_calls {
             let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-            let result = execute_mcp_tool_as(rt, turn_actor.clone(), name, args).await;
-            let (ok, model_text, ui_summary, maybe_img) = summarize_tool_result(&result);
+            let (ok, model_text, ui_summary, maybe_img) =
+                run_tool_with_progress(rt, turn_actor.clone(), name, args).await;
 
             tool_events.push(AiToolEvent {
                 tool: name.to_string(),
@@ -521,7 +604,19 @@ async fn run_anthropic_chat(
     let mut tool_events = Vec::new();
     let system_prompt = build_system_prompt(rt);
 
-    for _round in 0..8 {
+    for round in 0..8 {
+        rt.emit_ai_progress(
+            "thinking",
+            if round == 0 {
+                "Thinking...".to_string()
+            } else {
+                format!("Reviewing edits (step {})...", round + 1)
+            },
+            None,
+            None,
+            None,
+            None,
+        );
         let body = json!({
             "model": req.model.trim(),
             "max_tokens": 2048,
@@ -587,8 +682,8 @@ async fn run_anthropic_chat(
             let name = tu.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let input = tu.get("input").cloned().unwrap_or_else(|| json!({}));
 
-            let result = execute_mcp_tool_as(rt, turn_actor.clone(), name, input).await;
-            let (ok, model_text, ui_summary, maybe_img) = summarize_tool_result(&result);
+            let (ok, model_text, ui_summary, maybe_img) =
+                run_tool_with_progress(rt, turn_actor.clone(), name, input).await;
             tool_events.push(AiToolEvent {
                 tool: name.to_string(),
                 ok,

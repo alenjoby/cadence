@@ -169,12 +169,10 @@ export async function startExport(req: StartExportRequest): Promise<StartExportR
 }
 
 export async function sendExportFrame(jobId: string, rgba: Uint8Array): Promise<void> {
-  const copy = new Uint8Array(rgba.byteLength);
-  copy.set(rgba);
   const resp = await fetch(`${HTTP_BASE}/api/export/frame/${encodeURIComponent(jobId)}`, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
-    body: copy.buffer,
+    body: rgba as unknown as BodyInit,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({ error: resp.statusText }));
@@ -208,6 +206,15 @@ export interface CaptureFrameRequestEvent {
   request_id: string;
   time_sec: number;
   max_width: number;
+}
+
+export interface AiProgressEvent {
+  phase: "thinking" | "tool_start" | "tool_done" | "done" | "error";
+  message: string;
+  tool?: string | null;
+  ok?: boolean | null;
+  target_sec?: number | null;
+  target_clip_id?: string | null;
 }
 
 export interface SilenceAnalysisResult {
@@ -326,10 +333,12 @@ export async function openProjectWithDialog(): Promise<StateEnvelope | null> {
 export function subscribeLiveState(
   onUpdate: (envelope: StateEnvelope) => void,
   onCaptureFrame?: (req: CaptureFrameRequestEvent) => void,
+  onAiProgress?: (ev: AiProgressEvent) => void,
 ): () => void {
   if (isTauriRuntime()) {
     let unlistenState: (() => void) | null = null;
     let unlistenCapture: (() => void) | null = null;
+    let unlistenAi: (() => void) | null = null;
 
     listen<{ envelope: StateEnvelope }>("acut://state-changed", (event) => {
       if (event.payload?.envelope) {
@@ -349,9 +358,20 @@ export function subscribeLiveState(
       });
     }
 
+    if (onAiProgress) {
+      listen<AiProgressEvent>("acut://ai-progress", (event) => {
+        if (event.payload?.phase) {
+          onAiProgress(event.payload);
+        }
+      }).then((fn) => {
+        unlistenAi = fn;
+      });
+    }
+
     return () => {
       unlistenState?.();
       unlistenCapture?.();
+      unlistenAi?.();
     };
   }
 
@@ -364,6 +384,8 @@ export function subscribeLiveState(
         onUpdate(parsed.envelope);
       } else if (parsed?.event === "capture_frame_request" && onCaptureFrame) {
         onCaptureFrame(parsed);
+      } else if (parsed?.event === "ai_progress" && onAiProgress) {
+        onAiProgress(parsed);
       }
     } catch {
       // Ignore malformed frames

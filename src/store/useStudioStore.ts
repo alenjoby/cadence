@@ -11,6 +11,7 @@ import {
   removeSilencesSmart,
   saveProjectWithDialog,
   sendAiChat,
+  type AiProgressEvent,
   type AiToolEvent,
 } from "../api";
 import type { AiConnectionInfo, Clip, MediaAsset, StateEnvelope } from "../types";
@@ -84,11 +85,19 @@ interface StudioStore {
   aiChatConfig: AiChatConfig;
   chatMessages: UiChatMessage[];
   chatSending: boolean;
+  liveAiStatus: {
+    phase: string;
+    message: string;
+    steps: AiToolEvent[];
+    targetSec: number | null;
+    targetClipId: string | null;
+  } | null;
 
   // Setters
   setAiChatConfig: (patch: Partial<AiChatConfig>) => void;
   clearChat: () => void;
   sendChatPrompt: (prompt: string) => Promise<void>;
+  setLiveAiProgress: (ev: AiProgressEvent) => void;
   removeAsset: (assetId: string) => Promise<void>;
   setEnvelope: (env: StateEnvelope) => void;
   setLocalPlayhead: (sec: number) => void;
@@ -147,6 +156,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   aiChatConfig: loadSavedAiConfig(),
   chatMessages: [],
   chatSending: false,
+  liveAiStatus: null,
 
   setAiChatConfig: (patch) =>
     set((s) => {
@@ -159,6 +169,41 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       return { aiChatConfig: next };
     }),
   clearChat: () => set({ chatMessages: [] }),
+  setLiveAiProgress: (ev) =>
+    set((s) => {
+      if (ev.phase === "done" || ev.phase === "error") {
+        return { liveAiStatus: null };
+      }
+      const prev = s.liveAiStatus ?? {
+        phase: ev.phase,
+        message: ev.message,
+        steps: [],
+        targetSec: null,
+        targetClipId: null,
+      };
+      const steps = [...prev.steps];
+      if (ev.phase === "tool_start" && ev.tool) {
+        steps.push({ tool: ev.tool, ok: true, summary: "Running..." });
+      } else if (ev.phase === "tool_done" && ev.tool) {
+        const idx = steps.findIndex((st) => st.tool === ev.tool && st.summary === "Running...");
+        const entry: AiToolEvent = {
+          tool: ev.tool,
+          ok: ev.ok ?? true,
+          summary: ev.message,
+        };
+        if (idx >= 0) steps[idx] = entry;
+        else steps.push(entry);
+      }
+      return {
+        liveAiStatus: {
+          phase: ev.phase,
+          message: ev.message,
+          steps,
+          targetSec: ev.target_sec ?? prev.targetSec,
+          targetClipId: ev.target_clip_id ?? prev.targetClipId,
+        },
+      };
+    }),
   sendChatPrompt: async (prompt) => {
     const text = prompt.trim();
     if (!text || get().chatSending) return;
@@ -169,7 +214,17 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       content: text,
     };
     const nextHistory = [...get().chatMessages, userMsg];
-    set({ chatMessages: nextHistory, chatSending: true });
+    set({
+      chatMessages: nextHistory,
+      chatSending: true,
+      liveAiStatus: {
+        phase: "thinking",
+        message: "Thinking...",
+        steps: [],
+        targetSec: null,
+        targetClipId: null,
+      },
+    });
 
     try {
       const resp = await sendAiChat({
@@ -185,7 +240,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         content: resp.reply,
         toolEvents: resp.tool_events,
       };
-      set((s) => ({ chatMessages: [...s.chatMessages, assistantMsg], chatSending: false }));
+      set((s) => ({
+        chatMessages: [...s.chatMessages, assistantMsg],
+        chatSending: false,
+        liveAiStatus: null,
+      }));
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       const assistantMsg: UiChatMessage = {
@@ -194,7 +253,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         content: errMsg,
         error: true,
       };
-      set((s) => ({ chatMessages: [...s.chatMessages, assistantMsg], chatSending: false }));
+      set((s) => ({
+        chatMessages: [...s.chatMessages, assistantMsg],
+        chatSending: false,
+        liveAiStatus: null,
+      }));
     }
   },
   removeAsset: async (assetId) => {

@@ -49,6 +49,18 @@ pub enum EngineEvent {
         time_sec: f64,
         max_width: u32,
     },
+    AiProgress {
+        phase: String,
+        message: String,
+        #[serde(default)]
+        tool: Option<String>,
+        #[serde(default)]
+        ok: Option<bool>,
+        #[serde(default)]
+        target_sec: Option<f64>,
+        #[serde(default)]
+        target_clip_id: Option<String>,
+    },
 }
 
 type FrameWaiterMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>>;
@@ -142,6 +154,25 @@ impl AppRuntime {
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.events.subscribe()
+    }
+
+    pub fn emit_ai_progress(
+        &self,
+        phase: &str,
+        message: impl Into<String>,
+        tool: Option<&str>,
+        ok: Option<bool>,
+        target_sec: Option<f64>,
+        target_clip_id: Option<&str>,
+    ) {
+        let _ = self.events.send(EngineEvent::AiProgress {
+            phase: phase.to_string(),
+            message: message.into(),
+            tool: tool.map(|s| s.to_string()),
+            ok,
+            target_sec,
+            target_clip_id: target_clip_id.map(|s| s.to_string()),
+        });
     }
 
     pub fn snapshot(&self) -> StateEnvelope {

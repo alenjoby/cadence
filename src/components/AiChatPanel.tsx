@@ -63,6 +63,7 @@ export const AiChatPanel: React.FC = () => {
   const setAiChatConfig = useStudioStore((s) => s.setAiChatConfig);
   const chatMessages = useStudioStore((s) => s.chatMessages);
   const chatSending = useStudioStore((s) => s.chatSending);
+  const liveAiStatus = useStudioStore((s) => s.liveAiStatus);
   const sendChatPrompt = useStudioStore((s) => s.sendChatPrompt);
   const clearChat = useStudioStore((s) => s.clearChat);
   const dispatch = useStudioStore((s) => s.dispatch);
@@ -75,7 +76,7 @@ export const AiChatPanel: React.FC = () => {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatMessages, chatSending]);
+  }, [chatMessages, chatSending, liveAiStatus]);
 
   const handleProviderChange = (next: AiProviderId) => {
     const def = PROVIDER_DEFAULTS[next];
@@ -296,9 +297,30 @@ export const AiChatPanel: React.FC = () => {
         )}
 
         {chatSending && (
-          <div className="px-3 py-2 rounded-[10px] bg-[var(--bg-base)] border border-[var(--accent-border)] text-[11.5px] text-[var(--accent)] flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse" />
-            <span>Editing timeline...</span>
+          <div className="w-full space-y-1.5">
+            {liveAiStatus?.steps.map((ev, idx) => (
+              <div
+                key={`live_step_${idx}`}
+                className="px-2.5 py-1.5 rounded-[8px] bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-center gap-2 text-[10.5px]"
+              >
+                {ev.summary === "Running..." ? (
+                  <span className="w-3 h-3 rounded-full border-2 border-[var(--lavender)] border-t-transparent animate-spin shrink-0" />
+                ) : ev.ok ? (
+                  <CheckCircle size={13} className="text-[var(--accent)] shrink-0" />
+                ) : (
+                  <WarningCircle size={13} className="text-[var(--danger)] shrink-0" />
+                )}
+                <Wrench size={11} className="text-[var(--lavender)] shrink-0" />
+                <span className="font-mono text-[var(--text-primary)] shrink-0">
+                  {ev.tool}
+                </span>
+                <span className="text-[var(--text-muted)] truncate">{ev.summary}</span>
+              </div>
+            ))}
+            <div className="px-3 py-2 rounded-[10px] bg-[var(--bg-base)] border border-[var(--accent-border)] text-[11.5px] text-[var(--accent)] flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
+              <span className="truncate">{liveAiStatus?.message || "Thinking..."}</span>
+            </div>
           </div>
         )}
         <div ref={endRef} />

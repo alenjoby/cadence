@@ -229,7 +229,7 @@ impl ExportManager {
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
-            "fast".into(),
+            "veryfast".into(),
             "-crf".into(),
             crf.to_string(),
             "-pix_fmt".into(),
@@ -305,13 +305,14 @@ impl ExportManager {
             .get_mut(job_id)
             .ok_or_else(|| format!("export job not found: {}", job_id))?;
 
-        if rgba.len() != job.expected_frame_bytes {
+        if rgba.is_empty() || rgba.len() % job.expected_frame_bytes != 0 {
             return Err(format!(
-                "invalid RGBA frame size: got {}, expected {}",
+                "invalid RGBA frame batch size: got {}, expected multiple of {}",
                 rgba.len(),
                 job.expected_frame_bytes
             ));
         }
+        let batch_frames = (rgba.len() / job.expected_frame_bytes) as u64;
 
         let stdin = job
             .stdin
@@ -320,7 +321,7 @@ impl ExportManager {
         stdin
             .write_all(rgba)
             .map_err(|e| format!("failed writing frame to ffmpeg: {}", e))?;
-        job.frames_written += 1;
+        job.frames_written += batch_frames;
         Ok(job.frames_written)
     }
 

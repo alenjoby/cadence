@@ -13,7 +13,7 @@ import {
   TextT,
 } from "@phosphor-icons/react";
 import { useStudioStore } from "../store/useStudioStore";
-import type { Clip, Track } from "../types";
+import type { Clip, MediaAsset, Track } from "../types";
 import { InfoTip } from "./InfoTip";
 
 interface CanvasTimelineProps {
@@ -122,10 +122,15 @@ function clipColors(clip: Clip): { fill: string; accent: string; text: string } 
   return { fill: "#7594B4", accent: "#A7E8B5", text: "#101720" };
 }
 
-function canMoveClipToTrack(clip: Clip, targetTrack: Track): boolean {
+function canMoveClipToTrack(
+  clip: Clip,
+  targetTrack: Track,
+  asset?: MediaAsset,
+): boolean {
   if (targetTrack.locked) return false;
   if (clip.kind.type === "text") return targetTrack.kind === "text";
   if (clip.kind.type === "effect") return targetTrack.kind === "effect";
+  if (asset?.kind === "audio") return targetTrack.kind === "audio";
   return targetTrack.kind === "video" || targetTrack.kind === "overlay" || targetTrack.kind === "audio";
 }
 
@@ -146,6 +151,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
   const playheadSec = useStudioStore((s) => s.localPlayhead);
   const isPlaying = useStudioStore((s) => s.isPlaying);
   const beatMarkers = useStudioStore((s) => s.beatMarkers);
+  const liveAiStatus = useStudioStore((s) => s.liveAiStatus);
   const dispatch = useStudioStore((s) => s.dispatch);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -414,8 +420,13 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       }
 
       // Clip border
-      ctx.strokeStyle = isSelected ? "#A7E8B5" : "rgba(255, 255, 255, 0.14)";
-      ctx.lineWidth = isSelected ? 2 : 1;
+      const isAiTarget = liveAiStatus?.targetClipId === clip.id;
+      ctx.strokeStyle = isAiTarget
+        ? "#A89EE8"
+        : isSelected
+          ? "#A7E8B5"
+          : "rgba(255, 255, 255, 0.14)";
+      ctx.lineWidth = isAiTarget || isSelected ? 2 : 1;
       ctx.beginPath();
       ctx.roundRect(visX + 0.5, y + 0.5, Math.max(1, visW - 1), h - 1, 8);
       ctx.stroke();
@@ -556,6 +567,35 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       });
     }
 
+    // Live AI Co-Edit Cursor Needle
+    if (liveAiStatus && liveAiStatus.targetSec !== null) {
+      const aiX = Math.round(timeToX(liveAiStatus.targetSec)) + 0.5;
+      if (aiX >= -40 && aiX <= viewportWidth + 40) {
+        ctx.save();
+        ctx.strokeStyle = "#A89EE8";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        ctx.moveTo(aiX, 18);
+        ctx.lineTo(aiX, canvasHeight);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const aiTag = "AI";
+        ctx.font = '700 9px "IBM Plex Mono", ui-monospace, monospace';
+        const tagW = Math.ceil(ctx.measureText(aiTag).width) + 10;
+        const tagX = Math.max(2, Math.min(viewportWidth - tagW - 2, aiX - tagW / 2));
+        ctx.fillStyle = "#A89EE8";
+        ctx.beginPath();
+        ctx.roundRect(tagX, 3, tagW, 14, 4);
+        ctx.fill();
+        ctx.fillStyle = "#101118";
+        ctx.textBaseline = "middle";
+        ctx.fillText(aiTag, tagX + 5, 10.5);
+        ctx.restore();
+      }
+    }
+
     // Mint Green Playhead Needle + Rounded Timecode Pill Cap
     const phX = Math.round(timeToX(playheadSec)) + 0.5;
     if (phX >= -40 && phX <= viewportWidth + 40) {
@@ -586,6 +626,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     state,
     playheadSec,
     beatMarkers,
+    liveAiStatus,
     pxPerSec,
     viewportWidth,
     canvasHeight,
@@ -709,8 +750,14 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
 
       const laneIdx = Math.max(0, Math.min(state.tracks.length - 1, Math.floor((y - RULER_H) / TRACK_H)));
       const candidateTrack = state.tracks[laneIdx];
+      const clipAsset =
+        active.clip.kind.type === "media"
+          ? state.assets.find(
+              (a) => a.id === (active.clip.kind as { type: "media"; asset_id: string }).asset_id,
+            )
+          : undefined;
       const targetTrackId =
-        candidateTrack && canMoveClipToTrack(active.clip, candidateTrack)
+        candidateTrack && canMoveClipToTrack(active.clip, candidateTrack, clipAsset)
           ? candidateTrack.id
           : active.targetTrackId;
 
