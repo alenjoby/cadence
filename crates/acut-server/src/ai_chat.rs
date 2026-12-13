@@ -188,8 +188,25 @@ fn summarize_tool_result(val: &Value) -> (bool, String, String, Option<String>) 
         }
     }
     let joined = text_parts.join("\n");
-    let model_text = truncate_chars(&joined, 6000);
-    let ui_summary = truncate_chars(&joined, 260);
+    // Strip dense 240-float waveform arrays if get_project_state was called so TPM stays tiny
+    let cleaned = if joined.contains("\"waveform_peaks\"") {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&joined) {
+            if let Some(assets) = parsed.pointer_mut("/project/assets").and_then(|v| v.as_array_mut()) {
+                for a in assets {
+                    if let Some(obj) = a.as_object_mut() {
+                        obj.remove("waveform_peaks");
+                    }
+                }
+            }
+            serde_json::to_string(&parsed).unwrap_or(joined)
+        } else {
+            joined
+        }
+    } else {
+        joined
+    };
+    let model_text = truncate_chars(&cleaned, 4500);
+    let ui_summary = truncate_chars(&cleaned, 260);
     (!is_err, model_text, ui_summary, image_b64)
 }
 
@@ -245,6 +262,17 @@ fn flatten_image_messages_to_text(messages: &mut [Value]) -> bool {
     changed
 }
 
+fn parse_retry_delay_secs(err_msg: &str) -> Option<f64> {
+    let lower = err_msg.to_ascii_lowercase();
+    let idx = lower.find("try again in ")?;
+    let rest = &lower[idx + "try again in ".len()..];
+    let num_str: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num_str.parse::<f64>().ok().map(|s| s.clamp(1.0, 25.0))
+}
+
 async fn run_openai_compatible_chat(
     rt: &AppRuntime,
     req: AiChatRequest,
@@ -278,7 +306,8 @@ async fn run_openai_compatible_chat(
         "role": "system",
         "content": build_system_prompt(rt)
     })];
-    for m in &req.messages {
+    let start_msg = req.messages.len().saturating_sub(8);
+    for m in &req.messages[start_msg..] {
         messages.push(json!({ "role": m.role, "content": m.content }));
     }
 
@@ -315,7 +344,7 @@ async fn run_openai_compatible_chat(
         }
 
         let mut resp_data: Option<Value> = None;
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             let mut b = client
                 .post(&endpoint)
                 .header("Content-Type", "application/json");
@@ -351,12 +380,26 @@ async fn run_openai_compatible_chat(
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| parsed.to_string());
             let lower_err = err_msg.to_ascii_lowercase();
-            if attempt == 0
+            if attempt < 2
                 && status.as_u16() == 400
                 && (lower_err.contains("must be a string") || lower_err.contains("image"))
                 && flatten_image_messages_to_text(&mut messages)
             {
                 continue;
+            }
+            if attempt < 2 && status.as_u16() == 429 {
+                if let Some(wait_s) = parse_retry_delay_secs(&err_msg) {
+                    rt.emit_ai_progress(
+                        "thinking",
+                        format!("Rate limit pause ({:.0}s)...", wait_s.ceil()),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis((wait_s * 1000.0) as u64 + 350)).await;
+                    continue;
+                }
             }
             return Err(format!("API error ({}): {}", status.as_u16(), err_msg));
         }
