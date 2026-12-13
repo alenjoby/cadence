@@ -525,24 +525,21 @@ async fn run_gemini_chat(
             }
         }
 
-        if captured_images.is_empty() {
-            contents.push(json!({ "role": "user", "parts": response_parts }));
-        } else {
-            // Keep functionResponse count 1-to-1 with functionCalls, then supply vision frames in a user turn
-            contents.push(json!({ "role": "function", "parts": response_parts }));
-            let mut img_parts: Vec<Value> = vec![json!({
+        if !captured_images.is_empty() {
+            // Gemini v1beta only accepts "user" and "model" roles; append vision frames in the same user turn
+            response_parts.push(json!({
                 "text": "Captured viewport frame(s) from inspect_frame:"
-            })];
+            }));
             for b64 in captured_images {
-                img_parts.push(json!({
+                response_parts.push(json!({
                     "inlineData": {
                         "mimeType": "image/jpeg",
                         "data": b64
                     }
                 }));
             }
-            contents.push(json!({ "role": "user", "parts": img_parts }));
         }
+        contents.push(json!({ "role": "user", "parts": response_parts }));
     }
 
     Ok(AiChatResponse {

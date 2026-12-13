@@ -9,7 +9,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", DEFAULT_PORT));
     let live_server_required = configured_server_url.is_some();
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(120))
         .build()?;
 
     // Fallback in-process headless runtime when the desktop GUI is not open
