@@ -221,6 +221,30 @@ pub async fn run_ai_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiChatRe
     res
 }
 
+fn supports_openai_vision(provider: &str, base_url: &str, model: &str) -> bool {
+    if provider.eq_ignore_ascii_case("ollama") {
+        return false;
+    }
+    let m = model.to_ascii_lowercase();
+    if base_url.to_ascii_lowercase().contains("groq.com") {
+        return m.contains("vision") || m.contains("scout") || m.contains("maverick");
+    }
+    true
+}
+
+fn flatten_image_messages_to_text(messages: &mut [Value]) -> bool {
+    let mut changed = false;
+    for msg in messages.iter_mut() {
+        if msg.get("content").map(|c| c.is_array()).unwrap_or(false) {
+            msg["content"] = json!(
+                "inspect_frame captured a JPEG frame, but this model only accepts text messages. Continue editing using the timeline metadata."
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
 async fn run_openai_compatible_chat(
     rt: &AppRuntime,
     req: AiChatRequest,
@@ -290,28 +314,54 @@ async fn run_openai_compatible_chat(
                 .header("X-Title", "Cadence Video Editor");
         }
 
-        let body = json!({
-            "model": req.model.trim(),
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto"
-        });
+        let mut resp_data: Option<Value> = None;
+        for attempt in 0..2 {
+            let mut b = client
+                .post(&endpoint)
+                .header("Content-Type", "application/json");
+            if !req.api_key.trim().is_empty() {
+                b = b.header("Authorization", format!("Bearer {}", req.api_key.trim()));
+            }
+            if req.provider.eq_ignore_ascii_case("openrouter") {
+                b = b
+                    .header("HTTP-Referer", "https://github.com/alenjoby/cadence")
+                    .header("X-Title", "Cadence Video Editor");
+            }
+            let body = json!({
+                "model": req.model.trim(),
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "auto"
+            });
 
-        let resp = builder.json(&body).send().await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Invalid JSON response from model API: {}", e))?;
+            let resp = b.json(&body).send().await.map_err(|e| e.to_string())?;
+            let status = resp.status();
+            let parsed: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("Invalid JSON response from model API: {}", e))?;
 
-        if !status.is_success() {
-            let err_msg = data
+            if status.is_success() {
+                resp_data = Some(parsed);
+                break;
+            }
+            let err_msg = parsed
                 .pointer("/error/message")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| data.to_string());
+                .unwrap_or_else(|| parsed.to_string());
+            let lower_err = err_msg.to_ascii_lowercase();
+            if attempt == 0
+                && status.as_u16() == 400
+                && (lower_err.contains("must be a string") || lower_err.contains("image"))
+                && flatten_image_messages_to_text(&mut messages)
+            {
+                continue;
+            }
             return Err(format!("API error ({}): {}", status.as_u16(), err_msg));
         }
+        let _ = builder;
+        let data = resp_data.ok_or_else(|| "Model API request failed.".to_string())?;
 
         let Some(msg) = data.pointer("/choices/0/message").cloned() else {
             return Err("Model API returned no choices.".into());
@@ -369,7 +419,7 @@ async fn run_openai_compatible_chat(
             }));
         }
 
-        if !pending_images.is_empty() && !req.provider.eq_ignore_ascii_case("ollama") {
+        if !pending_images.is_empty() && supports_openai_vision(&req.provider, &base, &req.model) {
             let mut img_content: Vec<Value> = vec![json!({
                 "type": "text",
                 "text": "Captured viewport frame(s) from inspect_frame:"
@@ -383,6 +433,11 @@ async fn run_openai_compatible_chat(
             messages.push(json!({
                 "role": "user",
                 "content": img_content
+            }));
+        } else if !pending_images.is_empty() {
+            messages.push(json!({
+                "role": "user",
+                "content": "inspect_frame captured the viewport frame, but this text-only model cannot view images. Proceed using the timeline state and tool results."
             }));
         }
     }
