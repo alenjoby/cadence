@@ -6,6 +6,8 @@ use std::path::Path;
 use thiserror::Error;
 use uuid::Uuid;
 
+const MAX_CLIP_DURATION_SEC: f64 = 43_200.0; // 12 hours max clip length
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("track not found: {0}")]
@@ -88,6 +90,18 @@ impl EditorEngine {
         self.undo_stack.iter().any(|h| h.actor.is_ai())
     }
 
+    pub fn references_asset(&self, asset_id: &str) -> bool {
+        self.state.asset_by_id(asset_id).is_some()
+            || self
+                .undo_stack
+                .iter()
+                .any(|h| h.state.asset_by_id(asset_id).is_some())
+            || self
+                .redo_stack
+                .iter()
+                .any(|h| h.state.asset_by_id(asset_id).is_some())
+    }
+
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         let json = serde_json::to_string_pretty(&self.state)?;
         std::fs::write(path, json)?;
@@ -153,6 +167,12 @@ impl EditorEngine {
                         });
                     }
                     self.record_log(actor, cmd_name, &summary, None);
+                } else if matches!(
+                    cmd_name,
+                    "update_asset_proxy" | "update_asset_thumbnail" | "update_asset_waveform"
+                ) {
+                    // Metadata updates bump state revision for live UI refresh without polluting undo/redo
+                    working.revision += 1;
                 }
 
                 self.state = working;
@@ -208,23 +228,77 @@ impl EditorEngine {
     }
 
     fn perform_undo_last_ai(&mut self, actor: Actor) -> Result<DispatchResult, CoreError> {
-        let Some(idx) = self.undo_stack.iter().rposition(|h| h.actor.is_ai()) else {
+        let Some(last_ai_idx) = self.undo_stack.iter().rposition(|h| h.actor.is_ai()) else {
             return Err(CoreError::InvalidOperation("no AI action to undo".into()));
         };
-        let target = self.undo_stack[idx].clone();
+
+        let last_ai_snap = &self.undo_stack[last_ai_idx];
+        let turn_batch = last_ai_snap.batch_id.clone();
+        let turn_actor = last_ai_snap.actor.clone();
+        let is_grouped_turn = matches!(
+            &turn_actor,
+            Actor::Ai { client: Some(c) } if c.starts_with("ai_turn:")
+        );
+
+        let mut start_idx = last_ai_idx;
+        while start_idx > 0 {
+            let prev = &self.undo_stack[start_idx - 1];
+            if !prev.actor.is_ai() {
+                break;
+            }
+            let same_batch = turn_batch.is_some() && prev.batch_id == turn_batch;
+            let same_turn = is_grouped_turn && prev.actor == turn_actor;
+            if same_batch || same_turn {
+                start_idx -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let step_count = last_ai_idx - start_idx + 1;
         let current = self.state.clone();
-        self.undo_stack.truncate(idx);
+
+        // Preserve any human edits performed after this AI turn on the redo stack
+        for i in ((last_ai_idx + 1)..self.undo_stack.len()).rev() {
+            let snap = &self.undo_stack[i];
+            let next_state = if i + 1 < self.undo_stack.len() {
+                self.undo_stack[i + 1].state.clone()
+            } else {
+                current.clone()
+            };
+            self.redo_stack.push(HistorySnapshot {
+                state: next_state,
+                actor: snap.actor.clone(),
+                summary: snap.summary.clone(),
+                batch_id: snap.batch_id.clone(),
+            });
+        }
+
+        let state_after_ai = if last_ai_idx + 1 < self.undo_stack.len() {
+            self.undo_stack[last_ai_idx + 1].state.clone()
+        } else {
+            current
+        };
+        let ai_summary = if step_count > 1 {
+            format!("{} (+{} AI steps)", self.undo_stack[last_ai_idx].summary, step_count - 1)
+        } else {
+            self.undo_stack[last_ai_idx].summary.clone()
+        };
+
         self.redo_stack.push(HistorySnapshot {
-            state: current,
-            actor: target.actor.clone(),
-            summary: target.summary.clone(),
-            batch_id: target.batch_id.clone(),
+            state: state_after_ai,
+            actor: turn_actor,
+            summary: ai_summary.clone(),
+            batch_id: turn_batch.clone(),
         });
-        let mut restored = target.state;
+
+        let mut restored = self.undo_stack[start_idx].state.clone();
         restored.revision = self.state.revision + 1;
+        self.undo_stack.truncate(start_idx);
         self.state = restored;
-        let msg = format!("Rolled back AI edit: {}", target.summary);
-        self.record_log(actor, "undo_last_ai_action", &msg, target.batch_id);
+
+        let msg = format!("Rolled back AI edit: {}", ai_summary);
+        self.record_log(actor, "undo_last_ai_action", &msg, turn_batch);
         Ok(self.build_result(msg, None))
     }
 
@@ -469,7 +543,7 @@ fn apply_mutation(
             } else {
                 (asset.duration_sec - src_start).max(0.2)
             };
-            let dur = duration_sec.unwrap_or(default_dur).clamp(0.1, 7200.0);
+            let dur = duration_sec.unwrap_or(default_dur).clamp(0.1, MAX_CLIP_DURATION_SEC);
             let clip_id = format!("clip_{}", Uuid::new_v4().simple());
             let clip_name = name.unwrap_or_else(|| asset.name.clone());
             state.clips.push(Clip {
@@ -519,7 +593,7 @@ fn apply_mutation(
                     label
                 },
                 start_sec: start_sec.max(0.0),
-                duration_sec: duration_sec.clamp(0.2, 3600.0),
+                duration_sec: duration_sec.clamp(0.2, MAX_CLIP_DURATION_SEC),
                 kind: ClipKind::Text {
                     content: content.clone(),
                     font_family: "Inter".to_string(),
@@ -556,7 +630,7 @@ fn apply_mutation(
                 track_id,
                 name: name.clone(),
                 start_sec: start_sec.max(0.0),
-                duration_sec: duration_sec.clamp(0.2, 3600.0),
+                duration_sec: duration_sec.clamp(0.2, MAX_CLIP_DURATION_SEC),
                 kind: ClipKind::Effect {
                     effect_id,
                     intensity: intensity.unwrap_or(0.8).clamp(0.0, 2.0),
@@ -657,9 +731,9 @@ fn apply_mutation(
                     Some(a) if a.kind != MediaKind::Image => {
                         ((a.duration_sec - *source_start_sec) / speed.max(0.1)).max(0.2)
                     }
-                    _ => 7200.0,
+                    _ => MAX_CLIP_DURATION_SEC,
                 },
-                _ => 7200.0,
+                _ => MAX_CLIP_DURATION_SEC,
             };
 
             let clip = state
@@ -775,7 +849,7 @@ fn apply_mutation(
                 if let Some(r) = reversed {
                     *rev = r;
                 }
-                clip.duration_sec = (clip.duration_sec * ratio).clamp(0.2, 7200.0);
+                clip.duration_sec = (clip.duration_sec * ratio).clamp(0.2, MAX_CLIP_DURATION_SEC);
                 Ok((format!("Set '{}' speed to {:.2}x", clip.name, safe_speed), None))
             } else {
                 Err(CoreError::InvalidOperation("speed only applies to media clips".into()))
@@ -1155,5 +1229,105 @@ mod tests {
         let updated = engine.state().clip_by_id(&fx_id).unwrap();
         assert!((updated.start_sec - 0.5).abs() < 0.001);
         assert!((updated.duration_sec - 18.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn multi_tool_ai_turn_rollback_and_long_movie_duration() {
+        let mut engine = EditorEngine::new("Long Movie + AI Turn");
+        let mut movie = sample_video_asset();
+        movie.id = "movie_1".into();
+        movie.duration_sec = 12_600.0; // 3.5 hours
+        engine
+            .dispatch(Actor::Human, Command::RegisterAsset { asset: movie })
+            .unwrap();
+
+        let added = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddMediaClip {
+                    track_id: "track_video_1".into(),
+                    asset_id: "movie_1".into(),
+                    start_sec: 0.0,
+                    duration_sec: None,
+                    source_start_sec: Some(0.0),
+                    name: None,
+                },
+            )
+            .unwrap();
+        let clip_id = added.created_id.unwrap();
+        assert!(
+            (engine.state().clip_by_id(&clip_id).unwrap().duration_sec - 12_600.0).abs() < 0.001,
+            "3.5h movie should not be truncated at 7200s"
+        );
+
+        let ai_turn = Actor::Ai {
+            client: Some("ai_turn:t1".into()),
+        };
+        engine
+            .dispatch(
+                ai_turn.clone(),
+                Command::SplitClip {
+                    clip_id: clip_id.clone(),
+                    at_sec: 600.0,
+                },
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                ai_turn.clone(),
+                Command::AddTextClip {
+                    track_id: "track_text_1".into(),
+                    content: "Part 1".into(),
+                    start_sec: 0.0,
+                    duration_sec: 5.0,
+                    font_size: None,
+                    color: None,
+                    bg_color: None,
+                    animation: None,
+                },
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                ai_turn,
+                Command::AddEffectClip {
+                    track_id: "track_effect_1".into(),
+                    effect_id: "bloom".into(),
+                    name: "Bloom".into(),
+                    start_sec: 1.0,
+                    duration_sec: 4.0,
+                    intensity: None,
+                    params: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.state().clips.len(), 4);
+
+        // Human edit after the AI turn
+        let human_txt = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddTextClip {
+                    track_id: "track_text_1".into(),
+                    content: "Human Note".into(),
+                    start_sec: 10.0,
+                    duration_sec: 3.0,
+                    font_size: None,
+                    color: None,
+                    bg_color: None,
+                    animation: None,
+                },
+            )
+            .unwrap();
+        assert!(human_txt.created_id.is_some());
+        assert_eq!(engine.state().clips.len(), 5);
+
+        // Undo AI turn: reverts all 3 AI steps at once AND preserves Human edit on redo stack
+        let rolled = engine
+            .dispatch(Actor::Human, Command::UndoLastAiAction)
+            .unwrap();
+        assert_eq!(engine.state().clips.len(), 1);
+        assert!(rolled.can_redo);
+        assert!(!rolled.can_undo_ai);
     }
 }

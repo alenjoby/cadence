@@ -36,6 +36,8 @@ export default function App() {
   const compositorRef = useRef<WebGLCompositor | null>(null);
   const mediaPoolRef = useRef<MediaPool | null>(null);
   const scrubCommitTimerRef = useRef<number | null>(null);
+  const isScrubbingRef = useRef(false);
+  const lastCommittedPlayheadRef = useRef(0);
 
   const renderPreviewNow = useCallback((overrideSec?: number) => {
     const store = useStudioStore.getState();
@@ -131,8 +133,14 @@ export default function App() {
     const unsub = subscribeLiveState(
       (nextEnv) => {
         setEnvelope(nextEnv);
-        if (!useStudioStore.getState().isPlaying) {
-          setLocalPlayhead(nextEnv.state.playhead_sec);
+        const nextPh = nextEnv.state.playhead_sec;
+        if (
+          !useStudioStore.getState().isPlaying &&
+          !isScrubbingRef.current &&
+          Math.abs(nextPh - lastCommittedPlayheadRef.current) > 0.005
+        ) {
+          lastCommittedPlayheadRef.current = nextPh;
+          setLocalPlayhead(nextPh);
         }
       },
       handleCaptureFrameRequest,
@@ -199,7 +207,9 @@ export default function App() {
   const handleScrubPlayhead = useCallback(
     (sec: number, commit: boolean) => {
       const clamped = Math.max(0, sec);
+      const rounded = Math.round(clamped * 1000) / 1000;
       const store = useStudioStore.getState();
+      isScrubbingRef.current = true;
       if (store.isPlaying) setIsPlaying(false);
       setLocalPlayhead(clamped);
       if (store.envelope?.state && mediaPoolRef.current) {
@@ -208,12 +218,20 @@ export default function App() {
       }
       if (scrubCommitTimerRef.current) {
         window.clearTimeout(scrubCommitTimerRef.current);
+        scrubCommitTimerRef.current = null;
       }
       if (commit) {
-        dispatch({ command: "set_playhead", sec: Math.round(clamped * 1000) / 1000 });
+        lastCommittedPlayheadRef.current = rounded;
+        dispatch({ command: "set_playhead", sec: rounded }).finally(() => {
+          isScrubbingRef.current = false;
+        });
       } else {
         scrubCommitTimerRef.current = window.setTimeout(() => {
-          dispatch({ command: "set_playhead", sec: Math.round(clamped * 1000) / 1000 });
+          scrubCommitTimerRef.current = null;
+          lastCommittedPlayheadRef.current = rounded;
+          dispatch({ command: "set_playhead", sec: rounded }).finally(() => {
+            isScrubbingRef.current = false;
+          });
         }, 160);
       }
     },

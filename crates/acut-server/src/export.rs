@@ -1,7 +1,7 @@
 use acut_core::{ClipKind, MediaKind, ProjectState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,7 @@ struct ActiveExportJob {
     frames_written: u64,
     child: Child,
     stdin: Option<ChildStdin>,
+    stderr_reader: Option<std::thread::JoinHandle<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -52,7 +53,7 @@ pub struct ExportManager {
 }
 
 fn atempo_chain(mut speed: f64) -> Vec<String> {
-    speed = speed.clamp(0.25, 4.0);
+    speed = speed.clamp(0.1, 10.0);
     let mut parts = Vec::new();
     while speed > 2.0 {
         parts.push("atempo=2.0".to_string());
@@ -89,6 +90,9 @@ impl ExportManager {
         // Input 0: Raw RGBA frames streamed directly from the unified WebGL2 compositor
         let mut args: Vec<String> = vec![
             "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
             "-f".into(),
             "rawvideo".into(),
             "-vcodec".into(),
@@ -139,7 +143,7 @@ impl ExportManager {
                     continue;
                 }
 
-                let spd = speed.clamp(0.25, 4.0);
+                let spd = speed.clamp(0.1, 10.0);
                 let src_dur = (clip.duration_sec * spd).max(0.1);
                 if *source_start_sec > 0.01 {
                     args.push("-ss".into());
@@ -250,6 +254,25 @@ impl ExportManager {
             .take()
             .ok_or_else(|| "failed to open ffmpeg stdin".to_string())?;
 
+        // Drain stderr continuously on a helper thread so the OS pipe never fills and deadlocks
+        let stderr_reader = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut tail: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > 2048 {
+                        let drop_n = tail.len() - 2048;
+                        tail.drain(..drop_n);
+                    }
+                }
+                String::from_utf8_lossy(&tail).to_string()
+            })
+        });
+
         let job_id = format!("exp_{}", Uuid::new_v4().simple());
         let expected_frame_bytes = (width as usize) * (height as usize) * 4;
 
@@ -261,6 +284,7 @@ impl ExportManager {
                 frames_written: 0,
                 child,
                 stdin: Some(stdin),
+                stderr_reader,
             },
         );
 
@@ -311,22 +335,17 @@ impl ExportManager {
         // Drop stdin to signal EOF to ffmpeg
         drop(job.stdin.take());
 
-        let output = job
+        let status = job
             .child
-            .wait_with_output()
+            .wait()
             .map_err(|e| format!("failed waiting for ffmpeg exit: {}", e))?;
+        let stderr_tail = job
+            .stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail: String = stderr
-                .chars()
-                .rev()
-                .take(400)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            return Err(format!("ffmpeg export failed: {}", tail.trim()));
+        if !status.success() {
+            return Err(format!("ffmpeg export failed: {}", stderr_tail.trim()));
         }
 
         let meta = std::fs::metadata(&job.output_path).map_err(|e| e.to_string())?;
@@ -342,6 +361,9 @@ impl ExportManager {
             drop(job.stdin.take());
             let _ = job.child.kill();
             let _ = job.child.wait();
+            if let Some(h) = job.stderr_reader.take() {
+                let _ = h.join();
+            }
             let _ = std::fs::remove_file(&job.output_path);
         }
     }

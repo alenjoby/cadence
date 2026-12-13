@@ -427,6 +427,15 @@ pub async fn execute_mcp_tool(runtime: &AppRuntime, tool_name: &str, args: Value
     let ai_actor = Actor::Ai {
         client: Some("mcp".to_string()),
     };
+    execute_mcp_tool_as(runtime, ai_actor, tool_name, args).await
+}
+
+pub async fn execute_mcp_tool_as(
+    runtime: &AppRuntime,
+    ai_actor: Actor,
+    tool_name: &str,
+    args: Value,
+) -> Value {
 
     match tool_name {
         "get_project_state" => {

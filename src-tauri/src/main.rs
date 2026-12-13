@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use acut_core::{ffmpeg_versions, Actor, Command, DispatchResult};
+use acut_core::{ffmpeg_versions, Actor, Command};
 use acut_server::{start_server, AppRuntime, EngineEvent, StateEnvelope, DEFAULT_PORT};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
@@ -22,19 +22,25 @@ struct AiConnectionInfo {
 }
 
 #[tauri::command]
+fn get_server_base(state: State<'_, ManagedState>) -> String {
+    format!("http://127.0.0.1:{}", state.port)
+}
+
+#[tauri::command]
 fn get_snapshot(state: State<'_, ManagedState>) -> StateEnvelope {
     state.runtime.snapshot()
 }
 
 #[tauri::command]
-fn dispatch_human_command(
+async fn dispatch_human_command(
     state: State<'_, ManagedState>,
     command: Command,
-) -> Result<DispatchResult, String> {
+) -> Result<StateEnvelope, String> {
     state
         .runtime
         .dispatch(Actor::Human, command)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(state.runtime.snapshot())
 }
 
 #[tauri::command]
@@ -58,7 +64,7 @@ fn save_project_file(state: State<'_, ManagedState>, path: String) -> Result<(),
 }
 
 #[tauri::command]
-fn load_project_file(state: State<'_, ManagedState>, path: String) -> Result<StateEnvelope, String> {
+async fn load_project_file(state: State<'_, ManagedState>, path: String) -> Result<StateEnvelope, String> {
     state.runtime.load_project(Actor::Human, &path)
 }
 
@@ -101,7 +107,11 @@ async fn get_ai_connection_info(state: State<'_, ManagedState>) -> Result<AiConn
 }
 
 fn main() {
-    let proxy_dir = std::env::temp_dir().join("cadence_proxies");
+    let proxy_dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Cadence")
+        .join("media_cache");
     let runtime = AppRuntime::new(proxy_dir);
 
     tauri::Builder::default()
@@ -111,8 +121,14 @@ fn main() {
             let rt_for_events = runtime.clone();
             let app_handle = app.handle().clone();
 
-            tauri::async_runtime::spawn(async move {
-                let _ = start_server(rt_for_server, DEFAULT_PORT).await;
+            let bound_port = tauri::async_runtime::block_on(async move {
+                match start_server(rt_for_server.clone(), DEFAULT_PORT).await {
+                    Ok(addr) => addr.port(),
+                    Err(_) => start_server(rt_for_server, 0)
+                        .await
+                        .map(|a| a.port())
+                        .unwrap_or(DEFAULT_PORT),
+                }
             });
 
             tauri::async_runtime::spawn(async move {
@@ -165,11 +181,12 @@ fn main() {
 
             app.manage(ManagedState {
                 runtime,
-                port: DEFAULT_PORT,
+                port: bound_port,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_server_base,
             get_snapshot,
             dispatch_human_command,
             import_media_paths,

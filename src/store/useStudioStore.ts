@@ -5,6 +5,7 @@ import {
   dispatchHumanCommand,
   fetchAiConnectionInfo,
   fetchSnapshot,
+  initServerBase,
   openProjectWithDialog,
   pickAndImportMedia,
   removeSilencesSmart,
@@ -230,6 +231,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   hydrate: async () => {
     try {
+      await initServerBase();
       const snap = await fetchSnapshot();
       set({ envelope: snap, localPlayhead: snap.state.playhead_sec });
     } catch (err) {
@@ -372,7 +374,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     set({ smartBusy: "scenes" });
     try {
       const res = await detectScenesSmart(clip.id, 0.32);
-      const spd = Math.max(0.25, Math.min(4, mk.speed || 1));
+      const spd = Math.max(0.1, Math.min(10, mk.speed || 1));
       const srcStart = mk.source_start_sec;
       const srcEnd = srcStart + clip.duration_sec * spd;
       const validCuts = res.cuts.filter((t) => t > srcStart + 0.15 && t < srcEnd - 0.15);
@@ -416,7 +418,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     set({ smartBusy: "beats" });
     try {
       const res = await detectBeatsSmart(clip.id, 0.24, 0.65);
-      const spd = Math.max(0.25, Math.min(4, mk.speed || 1));
+      const spd = Math.max(0.1, Math.min(10, mk.speed || 1));
       const srcStart = mk.source_start_sec;
       const srcEnd = srcStart + clip.duration_sec * spd;
       const timelineBeats = res.beats

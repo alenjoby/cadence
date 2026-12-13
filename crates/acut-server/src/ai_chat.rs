@@ -1,7 +1,9 @@
-use crate::mcp::{execute_mcp_tool, mcp_tool_definitions};
+use crate::mcp::{execute_mcp_tool_as, mcp_tool_definitions};
 use crate::runtime::AppRuntime;
+use acut_core::Actor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
@@ -103,7 +105,14 @@ fn chat_tool_specs() -> Vec<Value> {
         .collect()
 }
 
-fn summarize_tool_result(val: &Value) -> (bool, String, Option<String>) {
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => format!("{}...", &s[..byte_idx]),
+        None => s.to_string(),
+    }
+}
+
+fn summarize_tool_result(val: &Value) -> (bool, String, String, Option<String>) {
     let is_err = val.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut text_parts = Vec::new();
     let mut image_b64 = None;
@@ -125,12 +134,9 @@ fn summarize_tool_result(val: &Value) -> (bool, String, Option<String>) {
         }
     }
     let joined = text_parts.join("\n");
-    let short = if joined.len() > 280 {
-        format!("{}...", &joined[..280])
-    } else {
-        joined
-    };
-    (!is_err, short, image_b64)
+    let model_text = truncate_chars(&joined, 6000);
+    let ui_summary = truncate_chars(&joined, 260);
+    (!is_err, model_text, ui_summary, image_b64)
 }
 
 pub async fn run_ai_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiChatResponse, String> {
@@ -142,11 +148,15 @@ pub async fn run_ai_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiChatRe
         return Err(format!("API key is required for provider '{}'.", provider));
     }
 
+    let turn_actor = Actor::Ai {
+        client: Some(format!("ai_turn:{}", Uuid::new_v4().simple())),
+    };
+
     match provider.as_str() {
-        "gemini" => run_gemini_chat(rt, req).await,
-        "anthropic" | "claude" => run_anthropic_chat(rt, req).await,
+        "gemini" => run_gemini_chat(rt, req, turn_actor).await,
+        "anthropic" | "claude" => run_anthropic_chat(rt, req, turn_actor).await,
         "openai" | "openrouter" | "ollama" | "custom" | "openai_compatible" => {
-            run_openai_compatible_chat(rt, req).await
+            run_openai_compatible_chat(rt, req, turn_actor).await
         }
         other => Err(format!("Unsupported AI provider: {}", other)),
     }
@@ -155,6 +165,7 @@ pub async fn run_ai_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiChatRe
 async fn run_openai_compatible_chat(
     rt: &AppRuntime,
     req: AiChatRequest,
+    turn_actor: Actor,
 ) -> Result<AiChatResponse, String> {
     let base = match req.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => custom.trim_end_matches('/').to_string(),
@@ -252,6 +263,7 @@ async fn run_openai_compatible_chat(
 
         messages.push(msg);
 
+        let mut pending_images: Vec<String> = Vec::new();
         for tc in tool_calls {
             let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0");
             let name = tc
@@ -264,18 +276,42 @@ async fn run_openai_compatible_chat(
                 .unwrap_or("{}");
             let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
 
-            let result = execute_mcp_tool(rt, name, args).await;
-            let (ok, summary, _img) = summarize_tool_result(&result);
+            let result = execute_mcp_tool_as(rt, turn_actor.clone(), name, args).await;
+            let (ok, model_text, ui_summary, maybe_img) = summarize_tool_result(&result);
             tool_events.push(AiToolEvent {
                 tool: name.to_string(),
                 ok,
-                summary: summary.clone(),
+                summary: ui_summary,
             });
+            if let Some(b64) = maybe_img {
+                pending_images.push(b64);
+            }
 
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call_id,
-                "content": serde_json::to_string(&result).unwrap_or(summary)
+                "content": if model_text.is_empty() {
+                    if ok { "ok".to_string() } else { "error".to_string() }
+                } else {
+                    model_text
+                }
+            }));
+        }
+
+        if !pending_images.is_empty() && !req.provider.eq_ignore_ascii_case("ollama") {
+            let mut img_content: Vec<Value> = vec![json!({
+                "type": "text",
+                "text": "Captured viewport frame(s) from inspect_frame:"
+            })];
+            for b64 in pending_images {
+                img_content.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:image/jpeg;base64,{}", b64) }
+                }));
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": img_content
             }));
         }
     }
@@ -286,7 +322,11 @@ async fn run_openai_compatible_chat(
     })
 }
 
-async fn run_gemini_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiChatResponse, String> {
+async fn run_gemini_chat(
+    rt: &AppRuntime,
+    req: AiChatRequest,
+    turn_actor: Actor,
+) -> Result<AiChatResponse, String> {
     let endpoint = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
         req.model.trim(),
@@ -378,35 +418,48 @@ async fn run_gemini_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiChatRe
         contents.push(model_content);
 
         let mut response_parts: Vec<Value> = Vec::new();
+        let mut captured_images: Vec<String> = Vec::new();
         for fc in fn_calls {
             let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-            let result = execute_mcp_tool(rt, name, args).await;
-            let (ok, summary, maybe_img) = summarize_tool_result(&result);
+            let result = execute_mcp_tool_as(rt, turn_actor.clone(), name, args).await;
+            let (ok, model_text, ui_summary, maybe_img) = summarize_tool_result(&result);
 
             tool_events.push(AiToolEvent {
                 tool: name.to_string(),
                 ok,
-                summary: summary.clone(),
+                summary: ui_summary,
             });
 
             response_parts.push(json!({
                 "functionResponse": {
                     "name": name,
-                    "response": { "ok": ok, "output": summary }
+                    "response": { "ok": ok, "output": model_text }
                 }
             }));
             if let Some(b64) = maybe_img {
-                response_parts.push(json!({
+                captured_images.push(b64);
+            }
+        }
+
+        if captured_images.is_empty() {
+            contents.push(json!({ "role": "user", "parts": response_parts }));
+        } else {
+            // Keep functionResponse count 1-to-1 with functionCalls, then supply vision frames in a user turn
+            contents.push(json!({ "role": "function", "parts": response_parts }));
+            let mut img_parts: Vec<Value> = vec![json!({
+                "text": "Captured viewport frame(s) from inspect_frame:"
+            })];
+            for b64 in captured_images {
+                img_parts.push(json!({
                     "inlineData": {
                         "mimeType": "image/jpeg",
                         "data": b64
                     }
                 }));
             }
+            contents.push(json!({ "role": "user", "parts": img_parts }));
         }
-
-        contents.push(json!({ "role": "user", "parts": response_parts }));
     }
 
     Ok(AiChatResponse {
@@ -437,7 +490,11 @@ fn sanitize_gemini_schema(schema: &Value) -> Value {
     }
 }
 
-async fn run_anthropic_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiChatResponse, String> {
+async fn run_anthropic_chat(
+    rt: &AppRuntime,
+    req: AiChatRequest,
+    turn_actor: Actor,
+) -> Result<AiChatResponse, String> {
     let endpoint = "https://api.anthropic.com/v1/messages";
     let tools: Vec<Value> = chat_tool_specs()
         .into_iter()
@@ -530,15 +587,15 @@ async fn run_anthropic_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiCha
             let name = tu.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let input = tu.get("input").cloned().unwrap_or_else(|| json!({}));
 
-            let result = execute_mcp_tool(rt, name, input).await;
-            let (ok, summary, maybe_img) = summarize_tool_result(&result);
+            let result = execute_mcp_tool_as(rt, turn_actor.clone(), name, input).await;
+            let (ok, model_text, ui_summary, maybe_img) = summarize_tool_result(&result);
             tool_events.push(AiToolEvent {
                 tool: name.to_string(),
                 ok,
-                summary: summary.clone(),
+                summary: ui_summary,
             });
 
-            let mut inner: Vec<Value> = vec![json!({ "type": "text", "text": summary })];
+            let mut inner: Vec<Value> = vec![json!({ "type": "text", "text": model_text })];
             if let Some(b64) = maybe_img {
                 inner.push(json!({
                     "type": "image",
@@ -564,4 +621,19 @@ async fn run_anthropic_chat(rt: &AppRuntime, req: AiChatRequest) -> Result<AiCha
         reply: "Completed requested edits.".to_string(),
         tool_events,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_chars_handles_multibyte_utf8_safely() {
+        let mut s = "a".repeat(279);
+        s.push('\u{1F3AC}'); // 4-byte character crossing byte 280
+        s.push_str(" extra text");
+        let truncated = truncate_chars(&s, 280);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 283);
+    }
 }

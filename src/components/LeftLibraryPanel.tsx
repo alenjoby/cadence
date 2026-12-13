@@ -333,9 +333,16 @@ export const LeftLibraryPanel: React.FC = () => {
                     <div className="relative aspect-video bg-[#1E2129] flex items-center justify-center overflow-hidden">
                       {asset.kind === "image" || asset.thumbnail_path ? (
                         <img
-                          src={thumbUrl(asset.id)}
+                          key={asset.thumbnail_path || asset.id}
+                          src={thumbUrl(asset.id, asset.thumbnail_path || asset.path)}
                           alt={asset.name}
                           loading="lazy"
+                          onLoad={(e) => {
+                            e.currentTarget.style.display = "";
+                          }}
+                          onError={(e) => {
+                            e.currentTarget.style.display = "none";
+                          }}
                           className="w-full h-full object-cover"
                         />
                       ) : asset.kind === "video" ? (

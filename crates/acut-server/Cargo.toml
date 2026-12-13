@@ -9,6 +9,7 @@ acut-core = { path = "../acut-core" }
 axum.workspace = true
 tower-http.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true

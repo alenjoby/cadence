@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SilenceSpan {
@@ -80,6 +81,15 @@ pub fn extract_audio_waveform(
     path: impl AsRef<Path>,
     num_bins: usize,
 ) -> Result<Vec<f32>, MediaError> {
+    extract_audio_waveform_cancellable(path, num_bins, None)
+}
+
+/// Cancellable streaming audio waveform extractor.
+pub fn extract_audio_waveform_cancellable(
+    path: impl AsRef<Path>,
+    num_bins: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<f32>, MediaError> {
     let p = path.as_ref();
     if !p.exists() {
         return Err(MediaError::FileNotFound(p.display().to_string()));
@@ -109,6 +119,11 @@ pub fn extract_audio_waveform(
     let mut leftover: Vec<u8> = Vec::with_capacity(4);
 
     loop {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MediaError::FfmpegFailed("cancelled".into()));
+        }
         let n = stdout.read(&mut buf)?;
         if n == 0 {
             break;

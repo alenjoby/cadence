@@ -1,7 +1,9 @@
 use crate::model::{MediaAsset, MediaKind};
 use serde::Deserialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -60,7 +62,7 @@ fn is_image_extension(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "avif")
+    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp" | "avif")
 }
 
 /// Probes any local video, image, or audio file using real `ffprobe`.
@@ -99,28 +101,6 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
         .iter()
         .find(|s| s.codec_type.as_deref() == Some("audio"));
 
-    let image_ext = is_image_extension(path_ref);
-    let kind = if image_ext
-        || video_stream
-            .and_then(|s| s.codec_name.as_deref())
-            .map(|c| matches!(c, "mjpeg" | "png" | "webp" | "bmp" | "gif"))
-            .unwrap_or(false)
-            && audio_stream.is_none()
-            && parsed
-                .format
-                .as_ref()
-                .and_then(|f| f.duration.as_deref())
-                .and_then(|d| d.parse::<f64>().ok())
-                .unwrap_or(0.0)
-                < 0.1
-    {
-        MediaKind::Image
-    } else if video_stream.is_some() {
-        MediaKind::Video
-    } else {
-        MediaKind::Audio
-    };
-
     let format_dur = parsed
         .format
         .as_ref()
@@ -130,6 +110,29 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
         .or(audio_stream)
         .and_then(|s| s.duration.as_deref())
         .and_then(|s| s.parse::<f64>().ok());
+    let raw_dur = format_dur.or(stream_dur).unwrap_or(0.0);
+
+    let ext_lower = path_ref
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let image_ext = is_image_extension(path_ref);
+    let kind = if image_ext
+        || (ext_lower == "gif" && raw_dur < 0.12)
+        || video_stream
+            .and_then(|s| s.codec_name.as_deref())
+            .map(|c| matches!(c, "mjpeg" | "png" | "webp" | "bmp"))
+            .unwrap_or(false)
+            && audio_stream.is_none()
+            && raw_dur < 0.1
+    {
+        MediaKind::Image
+    } else if video_stream.is_some() {
+        MediaKind::Video
+    } else {
+        MediaKind::Audio
+    };
 
     let duration_sec = match kind {
         MediaKind::Image => 4.0,
@@ -207,12 +210,77 @@ pub fn is_web_native_video(asset: &MediaAsset) -> bool {
     container_ok && vcodec_ok && acodec_ok
 }
 
+/// Runs an FFmpeg command while draining stderr on a reader thread and polling `cancel`
+/// so removing a media asset kills the child `ffmpeg.exe` process cleanly instead of orphaning it.
+pub fn run_ffmpeg_cancellable(
+    cmd: &mut ProcessCommand,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MediaError::FfmpegFailed(format!("could not spawn ffmpeg: {}", e)))?;
+
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut tail: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                tail.extend_from_slice(&chunk[..n]);
+                if tail.len() > 2048 {
+                    let drop_n = tail.len() - 2048;
+                    tail.drain(..drop_n);
+                }
+            }
+            String::from_utf8_lossy(&tail).to_string()
+        })
+    });
+
+    loop {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(MediaError::FfmpegFailed("cancelled".into()));
+        }
+        match child.try_wait()? {
+            Some(status) => {
+                let stderr_tail = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(MediaError::FfmpegFailed(stderr_tail));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(35)),
+        }
+    }
+}
+
 /// Extracts a lightweight 320px JPEG thumbnail in ~50ms using fast keyframe pre-seek (`-ss` before `-i`).
 pub fn generate_thumbnail(
     source_path: impl AsRef<Path>,
     out_dir: impl AsRef<Path>,
     asset_id: &str,
     duration_sec: f64,
+) -> Result<PathBuf, MediaError> {
+    generate_thumbnail_cancellable(source_path, out_dir, asset_id, duration_sec, None)
+}
+
+/// Cancellable thumbnail generator for background asset jobs.
+pub fn generate_thumbnail_cancellable(
+    source_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    asset_id: &str,
+    duration_sec: f64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, MediaError> {
     let src = source_path.as_ref();
     if !src.exists() {
@@ -222,8 +290,8 @@ pub fn generate_thumbnail(
     let out_path = out_dir.as_ref().join(format!("{}_thumb.jpg", asset_id));
     let seek_sec = (duration_sec * 0.1).clamp(0.0, 2.0);
 
-    let output = ProcessCommand::new("ffmpeg")
-        .args(["-y", "-ss", &format!("{:.2}", seek_sec), "-i"])
+    let mut cmd = ProcessCommand::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-ss", &format!("{:.2}", seek_sec), "-i"])
         .arg(src)
         .args([
             "-frames:v",
@@ -233,25 +301,31 @@ pub fn generate_thumbnail(
             "-q:v",
             "5",
         ])
-        .arg(&out_path)
-        .output()
-        .map_err(|e| MediaError::FfmpegFailed(format!("could not spawn ffmpeg: {}", e)))?;
+        .arg(&out_path);
 
-    if !output.status.success() {
-        return Err(MediaError::FfmpegFailed(
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
+    if let Err(e) = run_ffmpeg_cancellable(&mut cmd, cancel) {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(e);
     }
     Ok(out_path)
 }
 
 /// Generates a fast, storage-safe scrub proxy or instant stream-copy remux:
-/// - Short clips (<= 3 min): fast `-g 15` 720px H.264 proxy for snappy scrubbing
-/// - Long movies (> 3 min) with H.264 in MKV/AVI/MOV: instant `-c:v copy` remux to MP4 (seconds, not 20 min)
-/// - Long movies with non-web codecs (e.g. HEVC): lightweight `-g 30` ultrafast proxy
+/// - Short clips (<= 3 min): fast `-g 15` 720px H.264 proxy with audio preserved
+/// - Long movies (> 3 min) with H.264 in MKV/AVI/MOV: instant `-c:v copy` remux to MP4
+/// - Long movies with non-web codecs (e.g. HEVC): lightweight `-g 30` ultrafast proxy with audio preserved
 pub fn generate_scrub_proxy_smart(
     asset: &MediaAsset,
     proxy_dir: impl AsRef<Path>,
+) -> Result<Option<PathBuf>, MediaError> {
+    generate_scrub_proxy_smart_cancellable(asset, proxy_dir, None)
+}
+
+/// Cancellable scrub proxy generator that cleans up partial output files if aborted.
+pub fn generate_scrub_proxy_smart_cancellable(
+    asset: &MediaAsset,
+    proxy_dir: impl AsRef<Path>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<PathBuf>, MediaError> {
     let src = Path::new(&asset.path);
     if !src.exists() {
@@ -274,30 +348,32 @@ pub fn generate_scrub_proxy_smart(
 
     // Long H.264 MKV/AVI/MOV -> ultra-fast stream-copy remux to MP4 (+faststart)
     if asset.duration_sec > 180.0 && vcodec == "h264" {
-        let mut args = vec!["-y", "-i"];
         let mut cmd = ProcessCommand::new("ffmpeg");
-        cmd.args(&args).arg(src).args(["-c:v", "copy"]);
+        cmd.args(["-y", "-loglevel", "error", "-i"])
+            .arg(src)
+            .args(["-c:v", "copy"]);
         if asset.has_audio {
             let ac = asset.audio_codec.as_deref().unwrap_or("").to_ascii_lowercase();
             if ac == "aac" || ac == "mp3" {
                 cmd.args(["-c:a", "copy"]);
             } else {
-                cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+                cmd.args(["-c:a", "aac", "-b:a", "160k", "-ac", "2"]);
             }
         } else {
             cmd.arg("-an");
         }
-        args.clear();
-        let output = cmd
-            .args(["-movflags", "+faststart"])
-            .arg(&out_path)
-            .output()
-            .map_err(|e| MediaError::FfmpegFailed(format!("could not spawn ffmpeg: {}", e)))?;
+        cmd.args(["-movflags", "+faststart"]).arg(&out_path);
 
-        if output.status.success() {
-            return Ok(Some(out_path));
+        match run_ffmpeg_cancellable(&mut cmd, cancel) {
+            Ok(()) => return Ok(Some(out_path)),
+            Err(e) if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) => {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(e);
+            }
+            Err(_) => {
+                // Fall through to fast transcode if stream copy fails on quirky container timestamps
+            }
         }
-        // If stream copy fails on quirky container timestamps, fall through to fast transcode
     }
 
     let gop = if asset.duration_sec > 180.0 { "30" } else { "15" };
@@ -307,10 +383,14 @@ pub fn generate_scrub_proxy_smart(
         "scale='min(720,iw)':-2:flags=fast_bilinear"
     };
 
-    let output = ProcessCommand::new("ffmpeg")
-        .args(["-y", "-i"])
+    let mut cmd = ProcessCommand::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-i"])
         .arg(src)
         .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
             "-vf",
             scale,
             "-c:v",
@@ -325,24 +405,26 @@ pub fn generate_scrub_proxy_smart(
             gop,
             "-pix_fmt",
             "yuv420p",
-            "-an",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
             "-movflags",
             "+faststart",
         ])
-        .arg(&out_path)
-        .output()
-        .map_err(|e| MediaError::FfmpegFailed(format!("could not spawn ffmpeg: {}", e)))?;
+        .arg(&out_path);
 
-    if !output.status.success() {
-        return Err(MediaError::FfmpegFailed(
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
+    if let Err(e) = run_ffmpeg_cancellable(&mut cmd, cancel) {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(e);
     }
 
     Ok(Some(out_path))
 }
 
-/// Generates a lightweight H.264 scrub proxy for short clips.
+/// Generates a lightweight H.264 scrub proxy with preserved audio for short clips.
 pub fn generate_scrub_proxy(
     source_path: impl AsRef<Path>,
     proxy_dir: impl AsRef<Path>,
@@ -359,6 +441,10 @@ pub fn generate_scrub_proxy(
         .args(["-y", "-i"])
         .arg(src)
         .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
             "-vf",
             "scale='min(720,iw)':-2:flags=fast_bilinear",
             "-c:v",
@@ -373,7 +459,12 @@ pub fn generate_scrub_proxy(
             "15",
             "-pix_fmt",
             "yuv420p",
-            "-an",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
             "-movflags",
             "+faststart",
         ])
@@ -480,6 +571,8 @@ mod tests {
         let proxy = generate_scrub_proxy(&sample_mp4, tmp.join("proxies"), &asset.id)
             .expect("generate_scrub_proxy failed");
         assert!(proxy.exists());
+        let probed_proxy = probe_media(&proxy).expect("probe proxy failed");
+        assert!(probed_proxy.has_audio, "scrub proxy must preserve audio stream");
 
         let frame_jpg = tmp.join("frame.jpg");
         extract_frame_jpeg(&proxy, 0.5, &frame_jpg).expect("extract_frame_jpeg failed");

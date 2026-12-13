@@ -1098,8 +1098,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
                     <div className="w-12 h-8 rounded-[7px] bg-[var(--bg-base)] border border-[var(--border-subtle)] overflow-hidden shrink-0 flex items-center justify-center">
                       {selectedAsset.kind === "image" || selectedAsset.thumbnail_path ? (
                         <img
-                          src={thumbUrl(selectedAsset.id)}
+                          key={selectedAsset.thumbnail_path || selectedAsset.id}
+                          src={thumbUrl(selectedAsset.id, selectedAsset.thumbnail_path || selectedAsset.path)}
                           alt={selectedAsset.name}
+                          onLoad={(e) => {
+                            e.currentTarget.style.display = "";
+                          }}
+                          onError={(e) => {
+                            e.currentTarget.style.display = "none";
+                          }}
                           className="w-full h-full object-cover"
                         />
                       ) : selectedAsset.kind === "video" ? (

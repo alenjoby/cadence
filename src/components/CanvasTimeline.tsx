@@ -156,6 +156,9 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
   const [hoverCursor, setHoverCursor] = useState<string>("default");
   const dragRef = useRef<DragMode | null>(null);
   dragRef.current = drag;
+  const scrollSecRef = useRef(0);
+  scrollSecRef.current = scrollSec;
+  const manualScrollWhilePlayingRef = useRef(false);
 
   const state = envelope?.state;
   const pxPerSec = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, state?.zoom_px_per_sec || 72));
@@ -173,13 +176,18 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     setScrollSec((prev) => Math.max(0, Math.min(maxScrollSec, prev)));
   }, [maxScrollSec]);
 
-  // Auto-follow playhead smoothly during playback
   useEffect(() => {
-    if (!isPlaying) return;
-    if (playheadSec > scrollSec + visibleSec * 0.9 || playheadSec < scrollSec) {
+    manualScrollWhilePlayingRef.current = false;
+  }, [isPlaying]);
+
+  // Auto-follow playhead smoothly during playback unless user manually scrolled ahead
+  useEffect(() => {
+    if (!isPlaying || manualScrollWhilePlayingRef.current) return;
+    const cur = scrollSecRef.current;
+    if (playheadSec > cur + visibleSec * 0.9 || playheadSec < cur) {
       setScrollSec(Math.max(0, Math.min(maxScrollSec, playheadSec - visibleSec * 0.15)));
     }
-  }, [isPlaying, playheadSec, scrollSec, visibleSec, maxScrollSec]);
+  }, [isPlaying, playheadSec, visibleSec, maxScrollSec]);
 
   const canvasHeight = RULER_H + (state?.tracks.length ?? 5) * TRACK_H + 12;
 
@@ -385,7 +393,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
           ctx.fillStyle = "rgba(16, 23, 30, 0.30)";
           const startPx = Math.max(6, Math.floor(visX + 6));
           const endPx = Math.min(viewportWidth - 6, Math.floor(visRight - 6));
-          const spd = Math.max(0.25, Math.min(4, clip.kind.speed || 1));
+          const spd = Math.max(0.1, Math.min(10, clip.kind.speed || 1));
           const assetDur = Math.max(0.1, asset.duration_sec);
 
           for (let px = startPx; px < endPx; px += 3) {
@@ -631,6 +639,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     const { x, y } = getLocalCoords(e.clientX, e.clientY);
 
     if (y < RULER_H) {
+      manualScrollWhilePlayingRef.current = false;
       onScrubPlayhead(xToTime(x), false);
       setDrag({ kind: "scrub" });
       return;
@@ -780,6 +789,9 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       setZoom(nextZoom);
       setScrollSec(Math.max(0, anchorSec - cursorX / nextZoom));
     } else {
+      if (isPlaying) {
+        manualScrollWhilePlayingRef.current = true;
+      }
       const deltaPx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       setScrollSec((prev) => Math.max(0, Math.min(maxScrollSec, prev + deltaPx / pxPerSec)));
     }
@@ -961,7 +973,12 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
                 max={maxScrollSec}
                 step={Math.max(0.05, maxScrollSec / 500)}
                 value={scrollSec}
-                onChange={(e) => setScrollSec(parseFloat(e.target.value))}
+                onChange={(e) => {
+                  if (isPlaying) {
+                    manualScrollWhilePlayingRef.current = true;
+                  }
+                  setScrollSec(parseFloat(e.target.value));
+                }}
                 className="w-full h-1.5 accent-[var(--accent)] cursor-pointer"
                 title="Scroll timeline horizontally"
               />

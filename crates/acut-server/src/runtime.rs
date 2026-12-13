@@ -1,13 +1,15 @@
 use crate::export::ExportManager;
 use acut_core::{
-    detect_beats, detect_scenes, detect_silences, extract_audio_waveform,
-    extract_frame_jpeg_base64, generate_scrub_proxy_smart, generate_thumbnail, probe_media,
-    ActionLogEntry, Actor, BeatAnalysis, ClipKind, Command, CoreError, DispatchResult,
-    EditorEngine, MediaAsset, MediaKind, ProjectState, SceneAnalysis, SilenceAnalysis,
+    detect_beats, detect_scenes, detect_silences, extract_audio_waveform_cancellable,
+    extract_frame_jpeg_base64, generate_scrub_proxy_smart_cancellable,
+    generate_thumbnail_cancellable, is_web_native_video, probe_media, ActionLogEntry, Actor,
+    BeatAnalysis, ClipKind, Command, CoreError, DispatchResult, EditorEngine, MediaAsset,
+    MediaKind, ProjectState, SceneAnalysis, SilenceAnalysis,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
@@ -50,7 +52,12 @@ pub enum EngineEvent {
 }
 
 type FrameWaiterMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>>;
-type AssetJobMap = Arc<Mutex<HashMap<String, Vec<JoinHandle<()>>>>>;
+
+struct AssetJobEntry {
+    cancel: Arc<AtomicBool>,
+    handles: Vec<JoinHandle<()>>,
+}
+type AssetJobMap = Arc<Mutex<HashMap<String, AssetJobEntry>>>;
 
 #[derive(Clone)]
 pub struct AppRuntime {
@@ -75,18 +82,55 @@ impl AppRuntime {
         }
     }
 
+    fn get_or_create_cancel(&self, asset_id: &str) -> Arc<AtomicBool> {
+        let mut guard = self.bg_jobs.lock().unwrap();
+        let entry = guard.entry(asset_id.to_string()).or_insert_with(|| AssetJobEntry {
+            cancel: Arc::new(AtomicBool::new(false)),
+            handles: Vec::new(),
+        });
+        entry.cancel.store(false, Ordering::SeqCst);
+        entry.cancel.clone()
+    }
+
     fn register_bg_job(&self, asset_id: &str, handle: JoinHandle<()>) {
-        self.bg_jobs
-            .lock()
-            .unwrap()
-            .entry(asset_id.to_string())
-            .or_default()
-            .push(handle);
+        let mut guard = self.bg_jobs.lock().unwrap();
+        let entry = guard.entry(asset_id.to_string()).or_insert_with(|| AssetJobEntry {
+            cancel: Arc::new(AtomicBool::new(false)),
+            handles: Vec::new(),
+        });
+        entry.handles.retain(|h| !h.is_finished());
+        entry.handles.push(handle);
+    }
+
+    fn has_active_jobs(&self, asset_id: &str) -> bool {
+        let mut guard = self.bg_jobs.lock().unwrap();
+        if let Some(entry) = guard.get_mut(asset_id) {
+            entry.handles.retain(|h| !h.is_finished());
+            return !entry.handles.is_empty();
+        }
+        false
     }
 
     pub fn cancel_asset_jobs(&self, asset_id: &str) {
-        if let Some(handles) = self.bg_jobs.lock().unwrap().remove(asset_id) {
-            for h in handles {
+        if let Some(entry) = self.bg_jobs.lock().unwrap().remove(asset_id) {
+            entry.cancel.store(true, Ordering::SeqCst);
+            for h in entry.handles {
+                h.abort();
+            }
+        }
+    }
+
+    pub fn cancel_all_asset_jobs(&self) {
+        let entries: Vec<AssetJobEntry> = self
+            .bg_jobs
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for entry in entries {
+            entry.cancel.store(true, Ordering::SeqCst);
+            for h in entry.handles {
                 h.abort();
             }
         }
@@ -112,6 +156,11 @@ impl AppRuntime {
     }
 
     pub fn dispatch(&self, actor: Actor, cmd: Command) -> Result<DispatchResult, CoreError> {
+        let is_new_project = matches!(&cmd, Command::NewProject { .. });
+        let is_history_jump = matches!(
+            &cmd,
+            Command::Undo | Command::Redo | Command::UndoLastAiAction
+        );
         let cleanup_paths: Option<(String, Option<String>, Option<String>)> =
             if let Command::RemoveAsset { asset_id } = &cmd {
                 let eng = self.engine.read().expect("engine lock poisoned");
@@ -126,9 +175,13 @@ impl AppRuntime {
                 None
             };
 
-        let (res, envelope) = {
+        let (res, envelope, still_referenced) = {
             let mut eng = self.engine.write().expect("engine lock poisoned");
             let res = eng.dispatch(actor.clone(), cmd)?;
+            let still_ref = cleanup_paths
+                .as_ref()
+                .map(|(aid, _, _)| eng.references_asset(aid))
+                .unwrap_or(true);
             let env = StateEnvelope {
                 state: eng.state().clone(),
                 can_undo: eng.can_undo(),
@@ -136,17 +189,28 @@ impl AppRuntime {
                 can_undo_ai: eng.can_undo_ai(),
                 action_log: eng.action_log().to_vec(),
             };
-            (res, env)
+            (res, env, still_ref)
         };
+
+        if is_new_project {
+            self.cancel_all_asset_jobs();
+        }
 
         if let Some((aid, proxy_p, thumb_p)) = cleanup_paths {
             self.cancel_asset_jobs(&aid);
-            if let Some(p) = proxy_p {
-                let _ = std::fs::remove_file(p);
+            // Only remove cached temp files if the asset is no longer present in undo/redo history
+            if !still_referenced {
+                if let Some(p) = proxy_p {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(t) = thumb_p {
+                    let _ = std::fs::remove_file(t);
+                }
             }
-            if let Some(t) = thumb_p {
-                let _ = std::fs::remove_file(t);
-            }
+        }
+
+        if is_history_jump {
+            self.ensure_all_assets_ready();
         }
 
         let _ = self.events.send(EngineEvent::StateChanged {
@@ -163,6 +227,7 @@ impl AppRuntime {
     }
 
     pub fn load_project(&self, actor: Actor, path: &str) -> Result<StateEnvelope, String> {
+        self.cancel_all_asset_jobs();
         let envelope = {
             let mut eng = self.engine.write().expect("engine lock poisoned");
             eng.load_from_file(path).map_err(|e| e.to_string())?;
@@ -174,6 +239,7 @@ impl AppRuntime {
                 action_log: eng.action_log().to_vec(),
             }
         };
+        self.ensure_all_assets_ready();
         let _ = self.events.send(EngineEvent::StateChanged {
             actor,
             summary: format!("Loaded project '{}'", envelope.state.name),
@@ -256,7 +322,7 @@ impl AppRuntime {
                         return None;
                     }
                     let local = (t - clip.start_sec).max(0.0);
-                    let spd = speed.clamp(0.25, 4.0);
+                    let spd = speed.clamp(0.1, 10.0);
                     let src_t = if *reversed {
                         (source_start_sec + clip.duration_sec * spd - local * spd).max(0.0)
                     } else {
@@ -405,7 +471,7 @@ impl AppRuntime {
             return Err("no removable silence spans detected in this clip".into());
         }
 
-        let spd = speed.clamp(0.25, 4.0);
+        let spd = speed.clamp(0.1, 10.0);
         let clip_src_start = *source_start_sec;
         let clip_src_end = (clip_src_start + clip.duration_sec * spd).min(asset.duration_sec);
         let pad = pad_sec.clamp(0.0, 0.25);
@@ -458,8 +524,8 @@ impl AppRuntime {
     }
 
     /// Probes a local media file with real `ffprobe`, registers it in the project,
-    /// optionally appends it onto a track, and spawns background all-keyframe proxy
-    /// and real audio waveform generation.
+    /// optionally appends it onto a track, and spawns cancellable background thumbnail,
+    /// scrub proxy, and streaming waveform jobs.
     pub async fn import_media_file(
         &self,
         actor: Actor,
@@ -473,57 +539,84 @@ impl AppRuntime {
             .map_err(|e| format!("probe task failed: {}", e))?
             .map_err(|e| e.to_string())?;
 
-        let mut last_res = self
-            .dispatch(
-                actor.clone(),
-                Command::RegisterAsset {
-                    asset: asset.clone(),
-                },
-            )
-            .map_err(|e| e.to_string())?;
-
-        if add_to_timeline {
+        let last_res = if add_to_timeline {
+            let snap = self.snapshot().state;
             let target_track = track_id.unwrap_or_else(|| match asset.kind {
                 MediaKind::Audio => "track_audio_1".to_string(),
                 _ => "track_video_1".to_string(),
             });
-            let start_sec = last_res
-                .state
+            let start_sec = snap
                 .clips
                 .iter()
                 .filter(|c| c.track_id == target_track)
                 .map(|c| c.end_sec())
                 .fold(0.0_f64, f64::max);
 
-            last_res = self
-                .dispatch(
-                    actor,
-                    Command::AddMediaClip {
-                        track_id: target_track,
-                        asset_id: asset.id.clone(),
-                        start_sec,
-                        duration_sec: None,
-                        source_start_sec: Some(0.0),
-                        name: None,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-        }
+            self.dispatch(
+                actor,
+                Command::Batch {
+                    label: format!("Imported '{}'", asset.name),
+                    commands: vec![
+                        Command::RegisterAsset {
+                            asset: asset.clone(),
+                        },
+                        Command::AddMediaClip {
+                            track_id: target_track,
+                            asset_id: asset.id.clone(),
+                            start_sec,
+                            duration_sec: None,
+                            source_start_sec: Some(0.0),
+                            name: None,
+                        },
+                    ],
+                },
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            self.dispatch(
+                actor,
+                Command::RegisterAsset {
+                    asset: asset.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        self.spawn_jobs_for_asset(asset.clone());
+        Ok((asset, last_res))
+    }
+
+    pub fn spawn_jobs_for_asset(&self, asset: MediaAsset) {
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let cancel = self.get_or_create_cancel(&asset.id);
 
         // Fast 320px JPEG thumbnail (~50ms even for multi-GB movies)
-        if asset.kind == MediaKind::Video {
+        let needs_thumb = asset.kind == MediaKind::Video
+            && asset
+                .thumbnail_path
+                .as_deref()
+                .map(|p| !std::path::Path::new(p).exists())
+                .unwrap_or(true);
+        if needs_thumb {
             let runtime = self.clone();
             let src_path = asset.path.clone();
             let asset_id = asset.id.clone();
             let dur = asset.duration_sec;
             let thumb_dir = self.proxy_dir.clone();
             let aid_key = asset.id.clone();
-            let h = tokio::spawn(async move {
+            let cancel_flag = cancel.clone();
+            let h = rt_handle.spawn(async move {
                 let id_for_job = asset_id.clone();
+                let c_inner = cancel_flag.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    generate_thumbnail(&src_path, &thumb_dir, &id_for_job, dur)
+                    generate_thumbnail_cancellable(&src_path, &thumb_dir, &id_for_job, dur, Some(&c_inner))
                 })
                 .await;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Ok(Ok(thumb_path)) = res {
                     let _ = runtime.dispatch(
                         Actor::Human,
@@ -537,18 +630,30 @@ impl AppRuntime {
             self.register_bg_job(&aid_key, h);
         }
 
-        // Smart background proxy/remux (skips long web-native movies to prevent 20GB temp bloat)
-        if asset.kind == MediaKind::Video && !asset.proxy_ready {
+        // Smart background proxy/remux (skips long web-native movies to prevent multi-GB bloat)
+        let stream_direct = asset.duration_sec > 180.0 && is_web_native_video(&asset);
+        let proxy_missing = asset
+            .proxy_path
+            .as_deref()
+            .map(|p| !std::path::Path::new(p).exists())
+            .unwrap_or(true);
+        let needs_proxy = asset.kind == MediaKind::Video && !stream_direct && (!asset.proxy_ready || proxy_missing);
+        if needs_proxy {
             let runtime = self.clone();
             let asset_clone = asset.clone();
             let asset_id = asset.id.clone();
             let proxy_dir = self.proxy_dir.clone();
             let aid_key = asset.id.clone();
-            let h = tokio::spawn(async move {
+            let cancel_flag = cancel.clone();
+            let h = rt_handle.spawn(async move {
+                let c_inner = cancel_flag.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    generate_scrub_proxy_smart(&asset_clone, &proxy_dir)
+                    generate_scrub_proxy_smart_cancellable(&asset_clone, &proxy_dir, Some(&c_inner))
                 })
                 .await;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Ok(Ok(maybe_proxy)) = res {
                     let proxy_str = maybe_proxy.map(|p| p.to_string_lossy().to_string());
                     let _ = runtime.dispatch(
@@ -570,15 +675,21 @@ impl AppRuntime {
         }
 
         // Streaming low-RAM audio waveform extraction for clips <= 15 minutes
-        if asset.has_audio && asset.duration_sec <= 900.0 {
+        if asset.has_audio && asset.duration_sec <= 900.0 && asset.waveform_peaks.is_empty() {
             let runtime = self.clone();
             let src_path = asset.path.clone();
             let asset_id = asset.id.clone();
             let aid_key = asset.id.clone();
-            let h = tokio::spawn(async move {
-                let res =
-                    tokio::task::spawn_blocking(move || extract_audio_waveform(&src_path, 240))
-                        .await;
+            let cancel_flag = cancel.clone();
+            let h = rt_handle.spawn(async move {
+                let c_inner = cancel_flag.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    extract_audio_waveform_cancellable(&src_path, 240, Some(&c_inner))
+                })
+                .await;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Ok(Ok(peaks)) = res {
                     if !peaks.is_empty() {
                         let _ = runtime.dispatch(
@@ -593,7 +704,18 @@ impl AppRuntime {
             });
             self.register_bg_job(&aid_key, h);
         }
+    }
 
-        Ok((asset, last_res))
+    pub fn ensure_all_assets_ready(&self) {
+        let assets = self.snapshot().state.assets;
+        for asset in assets {
+            if self.has_active_jobs(&asset.id) {
+                continue;
+            }
+            if !std::path::Path::new(&asset.path).exists() {
+                continue;
+            }
+            self.spawn_jobs_for_asset(asset);
+        }
     }
 }

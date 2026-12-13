@@ -9,18 +9,32 @@ import type {
   StateEnvelope,
 } from "./types";
 
-export const HTTP_BASE = "http://127.0.0.1:47890";
+export let HTTP_BASE = "http://127.0.0.1:47890";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function initServerBase(): Promise<string> {
+  if (!isTauriRuntime()) return HTTP_BASE;
+  try {
+    const base = await invoke<string>("get_server_base");
+    if (base && base.startsWith("http")) {
+      HTTP_BASE = base;
+    }
+  } catch {
+    // Keep default base URL if invoked before setup
+  }
+  return HTTP_BASE;
 }
 
 export function mediaUrl(assetId: string, variant: "proxy" | "source" = "proxy"): string {
   return `${HTTP_BASE}/media/${encodeURIComponent(assetId)}?variant=${variant}`;
 }
 
-export function thumbUrl(assetId: string): string {
-  return `${HTTP_BASE}/thumb/${encodeURIComponent(assetId)}`;
+export function thumbUrl(assetId: string, cacheKey?: string | null): string {
+  const base = `${HTTP_BASE}/thumb/${encodeURIComponent(assetId)}`;
+  return cacheKey ? `${base}?v=${encodeURIComponent(cacheKey)}` : base;
 }
 
 export interface AiChatApiMessage {
@@ -77,14 +91,7 @@ export async function fetchSnapshot(): Promise<StateEnvelope> {
 
 export async function dispatchHumanCommand(command: Record<string, unknown>): Promise<StateEnvelope> {
   if (isTauriRuntime()) {
-    const res = await invoke<{
-      state: StateEnvelope["state"];
-      can_undo: boolean;
-      can_redo: boolean;
-      can_undo_ai: boolean;
-    }>("dispatch_human_command", { command });
-    const snap = await fetchSnapshot();
-    return { ...snap, ...res };
+    return invoke<StateEnvelope>("dispatch_human_command", { command });
   }
   const resp = await fetch(`${HTTP_BASE}/api/dispatch`, {
     method: "POST",
@@ -348,7 +355,8 @@ export function subscribeLiveState(
     };
   }
 
-  const ws = new WebSocket("ws://127.0.0.1:47890/ws");
+  const wsUrl = `${HTTP_BASE.replace(/^http/, "ws")}/ws`;
+  const ws = new WebSocket(wsUrl);
   ws.onmessage = (evt) => {
     try {
       const parsed = JSON.parse(evt.data);

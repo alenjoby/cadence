@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tower_http::cors::{Any, CorsLayer};
+use tokio_util::io::ReaderStream;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 pub const DEFAULT_PORT: u16 = 47890;
 const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per open-ended range chunk
@@ -157,9 +158,23 @@ struct ProjectPathRequest {
     path: String,
 }
 
+fn is_allowed_local_origin(origin: &HeaderValue, _req: &axum::http::request::Parts) -> bool {
+    let Ok(s) = origin.to_str() else {
+        return false;
+    };
+    s == "tauri://localhost"
+        || s == "http://tauri.localhost"
+        || s == "https://tauri.localhost"
+        || s == "http://localhost"
+        || s == "http://127.0.0.1"
+        || s.starts_with("http://localhost:")
+        || s.starts_with("http://127.0.0.1:")
+        || s.starts_with("tauri://")
+}
+
 pub fn build_router(runtime: AppRuntime) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(is_allowed_local_origin))
         .allow_methods(Any)
         .allow_headers(Any)
         .expose_headers([
@@ -217,7 +232,9 @@ pub async fn start_server(runtime: AppRuntime, port: u16) -> Result<SocketAddr, 
 
 async fn health_handler(State(rt): State<AppRuntime>) -> Json<Value> {
     let env = rt.snapshot();
-    let (ffmpeg, ffprobe) = ffmpeg_versions();
+    let (ffmpeg, ffprobe) = tokio::task::spawn_blocking(ffmpeg_versions)
+        .await
+        .unwrap_or((None, None));
     Json(json!({
         "status": "ok",
         "app": "cadence",
@@ -384,16 +401,13 @@ async fn media_handler(
             return resp;
         };
 
-        let chunk_len = (end - start + 1) as usize;
+        let chunk_len = end - start + 1;
         if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
             return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
         }
-        let mut buf = vec![0u8; chunk_len];
-        if file.read_exact(&mut buf).await.is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
-        }
+        let stream = ReaderStream::with_capacity(file.take(chunk_len), 64 * 1024);
 
-        let mut resp = Response::new(Body::from(buf));
+        let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
         let h = resp.headers_mut();
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
@@ -410,13 +424,9 @@ async fn media_handler(
         return resp;
     }
 
-    // Full response for non-range requests (images, small audio/video files)
-    let mut buf = Vec::with_capacity(file_len.min(32 * 1024 * 1024) as usize);
-    if file.read_to_end(&mut buf).await.is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
-    }
-
-    let mut resp = Response::new(Body::from(buf));
+    // Stream full response in 64KB chunks without loading multi-GB files into RAM
+    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));

@@ -15,7 +15,7 @@ interface ManagedMedia {
 export function computeClipMediaTime(clip: Clip, asset: MediaAsset, timelineSec: number): number {
   if (clip.kind.type !== "media") return 0;
   const local = Math.max(0, Math.min(clip.duration_sec, timelineSec - clip.start_sec));
-  const speed = Math.max(0.25, Math.min(4.0, clip.kind.speed || 1));
+  const speed = Math.max(0.1, Math.min(10.0, clip.kind.speed || 1));
   const rawOffset = local * speed;
   const maxSrc = Math.max(0.05, asset.duration_sec - 0.02);
   if (clip.kind.reversed) {
@@ -80,11 +80,25 @@ export class MediaPool {
     if (existing && existing.assetId === asset.id) {
       if (existing.isVideo && existing.variant !== desiredVariant) {
         const prevTime = existing.element.currentTime || 0;
+        const wasPlaying = !existing.element.paused;
+        const prevMuted = existing.element.muted;
+        const prevVol = existing.element.volume;
+        const prevRate = existing.element.playbackRate;
         existing.variant = desiredVariant;
         existing.seeking = false;
         existing.pendingTime = prevTime;
         existing.element.src = mediaUrl(asset.id, desiredVariant);
         existing.element.load();
+        existing.element.muted = prevMuted;
+        existing.element.volume = prevVol;
+        try {
+          existing.element.playbackRate = prevRate;
+        } catch {
+          // Ignore rate clamp failure
+        }
+        if (wasPlaying) {
+          existing.element.play().catch(() => {});
+        }
       }
       return existing;
     }
@@ -201,15 +215,15 @@ export class MediaPool {
 
       const sampleSec = Math.max(playheadSec, clip.start_sec);
       const targetSec = computeClipMediaTime(clip, asset, sampleSec);
-      const speed = Math.max(0.25, Math.min(4.0, clip.kind.speed || 1));
+      const rate = Math.max(0.25, Math.min(4.0, clip.kind.speed || 1));
 
       if (isPlaying && !clip.kind.reversed) {
         const vol = track?.muted ? 0 : computeClipVolume(clip, playheadSec);
         el.muted = !asset.has_audio || vol <= 0.004;
         el.volume = vol;
-        if (Math.abs(el.playbackRate - speed) > 0.01) {
+        if (Math.abs(el.playbackRate - rate) > 0.01) {
           try {
-            el.playbackRate = speed;
+            el.playbackRate = rate;
           } catch {
             // Browser rejected extreme playbackRate
           }
@@ -228,13 +242,19 @@ export class MediaPool {
       }
     }
 
-    // Prune deleted clips
+    // Prune deleted clips and evicted image elements
     for (const [clipId, managed] of this.previewMedia.entries()) {
       if (!liveClipIds.has(clipId)) {
         managed.element.pause();
         managed.element.removeAttribute("src");
         managed.element.load();
         this.previewMedia.delete(clipId);
+      }
+    }
+    for (const [assetId, img] of this.images.entries()) {
+      if (!assetById.has(assetId)) {
+        img.removeAttribute("src");
+        this.images.delete(assetId);
       }
     }
   }
