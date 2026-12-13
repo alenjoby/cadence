@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for A-Cut Desktop","local":true,"windows":["main"],"permissions":["core:default","dialog:default"]}}

@@ -1,0 +1,1159 @@
+use crate::commands::Command;
+use crate::model::*;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("track not found: {0}")]
+    TrackNotFound(String),
+    #[error("asset not found: {0}")]
+    AssetNotFound(String),
+    #[error("clip not found: {0}")]
+    ClipNotFound(String),
+    #[error("track is locked: {0}")]
+    TrackLocked(String),
+    #[error("invalid operation: {0}")]
+    InvalidOperation(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone)]
+struct HistorySnapshot {
+    state: ProjectState,
+    actor: Actor,
+    summary: String,
+    batch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchResult {
+    pub revision: u64,
+    pub summary: String,
+    pub created_id: Option<String>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub can_undo_ai: bool,
+    pub state: ProjectState,
+}
+
+pub struct EditorEngine {
+    state: ProjectState,
+    undo_stack: Vec<HistorySnapshot>,
+    redo_stack: Vec<HistorySnapshot>,
+    action_log: Vec<ActionLogEntry>,
+    max_history: usize,
+}
+
+impl Default for EditorEngine {
+    fn default() -> Self {
+        Self::new("Untitled Project")
+    }
+}
+
+impl EditorEngine {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            state: ProjectState::new(name, ProjectSettings::default()),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            action_log: Vec::new(),
+            max_history: 120,
+        }
+    }
+
+    pub fn state(&self) -> &ProjectState {
+        &self.state
+    }
+
+    pub fn action_log(&self) -> &[ActionLogEntry] {
+        &self.action_log
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn can_undo_ai(&self) -> bool {
+        self.undo_stack.iter().any(|h| h.actor.is_ai())
+    }
+
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let json = serde_json::to_string_pretty(&self.state)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn load_from_file(&mut self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let raw = std::fs::read_to_string(path)?;
+        let loaded: ProjectState = serde_json::from_str(&raw)?;
+        self.state = loaded;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, actor: Actor, cmd: Command) -> Result<DispatchResult, CoreError> {
+        match cmd {
+            Command::Undo => return self.perform_undo(actor),
+            Command::Redo => return self.perform_redo(actor),
+            Command::UndoLastAiAction => return self.perform_undo_last_ai(actor),
+            Command::Batch { label, commands } => {
+                if commands.is_empty() {
+                    return Err(CoreError::InvalidOperation("batch has no commands".into()));
+                }
+                let batch_id = format!("batch_{}", Uuid::new_v4().simple());
+                let prev_state = self.state.clone();
+                let mut working = self.state.clone();
+                let mut last_created = None;
+
+                for sub in commands {
+                    let (_, created) = apply_mutation(&mut working, sub)?;
+                    if created.is_some() {
+                        last_created = created;
+                    }
+                }
+
+                working.revision += 1;
+                self.push_undo(HistorySnapshot {
+                    state: prev_state,
+                    actor: actor.clone(),
+                    summary: label.clone(),
+                    batch_id: Some(batch_id.clone()),
+                });
+                self.state = working;
+                self.record_log(actor, "batch", &label, Some(batch_id));
+                return Ok(self.build_result(label, last_created));
+            }
+            other => {
+                let cmd_name = other.name();
+                let ephemeral = other.is_ephemeral_ui_command();
+                let prev_state = if ephemeral { None } else { Some(self.state.clone()) };
+                let mut working = self.state.clone();
+                let (summary, created_id) = apply_mutation(&mut working, other)?;
+
+                if !ephemeral {
+                    working.revision += 1;
+                    if let Some(prev) = prev_state {
+                        self.push_undo(HistorySnapshot {
+                            state: prev,
+                            actor: actor.clone(),
+                            summary: summary.clone(),
+                            batch_id: None,
+                        });
+                    }
+                    self.record_log(actor, cmd_name, &summary, None);
+                }
+
+                self.state = working;
+                Ok(self.build_result(summary, created_id))
+            }
+        }
+    }
+
+    fn push_undo(&mut self, snap: HistorySnapshot) {
+        self.undo_stack.push(snap);
+        if self.undo_stack.len() > self.max_history {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn perform_undo(&mut self, actor: Actor) -> Result<DispatchResult, CoreError> {
+        let Some(prev) = self.undo_stack.pop() else {
+            return Err(CoreError::InvalidOperation("nothing to undo".into()));
+        };
+        let current = self.state.clone();
+        self.redo_stack.push(HistorySnapshot {
+            state: current,
+            actor: prev.actor.clone(),
+            summary: prev.summary.clone(),
+            batch_id: prev.batch_id.clone(),
+        });
+        let mut restored = prev.state;
+        restored.revision = self.state.revision + 1;
+        self.state = restored;
+        let msg = format!("Undid: {}", prev.summary);
+        self.record_log(actor, "undo", &msg, prev.batch_id);
+        Ok(self.build_result(msg, None))
+    }
+
+    fn perform_redo(&mut self, actor: Actor) -> Result<DispatchResult, CoreError> {
+        let Some(next) = self.redo_stack.pop() else {
+            return Err(CoreError::InvalidOperation("nothing to redo".into()));
+        };
+        let current = self.state.clone();
+        self.undo_stack.push(HistorySnapshot {
+            state: current,
+            actor: next.actor.clone(),
+            summary: next.summary.clone(),
+            batch_id: next.batch_id.clone(),
+        });
+        let mut restored = next.state;
+        restored.revision = self.state.revision + 1;
+        self.state = restored;
+        let msg = format!("Redid: {}", next.summary);
+        self.record_log(actor, "redo", &msg, next.batch_id);
+        Ok(self.build_result(msg, None))
+    }
+
+    fn perform_undo_last_ai(&mut self, actor: Actor) -> Result<DispatchResult, CoreError> {
+        let Some(idx) = self.undo_stack.iter().rposition(|h| h.actor.is_ai()) else {
+            return Err(CoreError::InvalidOperation("no AI action to undo".into()));
+        };
+        let target = self.undo_stack[idx].clone();
+        let current = self.state.clone();
+        self.undo_stack.truncate(idx);
+        self.redo_stack.push(HistorySnapshot {
+            state: current,
+            actor: target.actor.clone(),
+            summary: target.summary.clone(),
+            batch_id: target.batch_id.clone(),
+        });
+        let mut restored = target.state;
+        restored.revision = self.state.revision + 1;
+        self.state = restored;
+        let msg = format!("Rolled back AI edit: {}", target.summary);
+        self.record_log(actor, "undo_last_ai_action", &msg, target.batch_id);
+        Ok(self.build_result(msg, None))
+    }
+
+    fn record_log(
+        &mut self,
+        actor: Actor,
+        command_name: &str,
+        summary: &str,
+        batch_id: Option<String>,
+    ) {
+        self.action_log.push(ActionLogEntry {
+            id: format!("act_{}", Uuid::new_v4().simple()),
+            timestamp: Utc::now(),
+            actor,
+            command_name: command_name.to_string(),
+            summary: summary.to_string(),
+            batch_id,
+        });
+        if self.action_log.len() > 250 {
+            self.action_log.remove(0);
+        }
+    }
+
+    fn build_result(&self, summary: String, created_id: Option<String>) -> DispatchResult {
+        DispatchResult {
+            revision: self.state.revision,
+            summary,
+            created_id,
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+            can_undo_ai: self.can_undo_ai(),
+            state: self.state.clone(),
+        }
+    }
+}
+
+fn ensure_track_unlocked(state: &ProjectState, track_id: &str) -> Result<(), CoreError> {
+    let track = state
+        .track_by_id(track_id)
+        .ok_or_else(|| CoreError::TrackNotFound(track_id.to_string()))?;
+    if track.locked {
+        return Err(CoreError::TrackLocked(track_id.to_string()));
+    }
+    Ok(())
+}
+
+fn apply_mutation(
+    state: &mut ProjectState,
+    cmd: Command,
+) -> Result<(String, Option<String>), CoreError> {
+    match cmd {
+        Command::NewProject {
+            name,
+            width,
+            height,
+            fps,
+        } => {
+            let settings = ProjectSettings {
+                width: width.unwrap_or(1920).clamp(320, 3840),
+                height: height.unwrap_or(1080).clamp(320, 3840),
+                fps: fps.unwrap_or(30.0).clamp(12.0, 120.0),
+                background_color: "#000000".to_string(),
+            };
+            let next = ProjectState::new(name.clone(), settings);
+            let id = next.id.clone();
+            *state = next;
+            Ok((format!("Created project '{}'", name), Some(id)))
+        }
+        Command::RenameProject { name } => {
+            let clean = name.trim();
+            if clean.is_empty() {
+                return Err(CoreError::InvalidOperation("project name cannot be empty".into()));
+            }
+            state.name = clean.to_string();
+            Ok((format!("Renamed project to '{}'", state.name), None))
+        }
+        Command::SetProjectSettings {
+            width,
+            height,
+            fps,
+            background_color,
+        } => {
+            if let Some(w) = width {
+                state.settings.width = (w.clamp(320, 3840) / 2) * 2;
+            }
+            if let Some(h) = height {
+                state.settings.height = (h.clamp(320, 3840) / 2) * 2;
+            }
+            if let Some(f) = fps {
+                state.settings.fps = f.clamp(12.0, 120.0);
+            }
+            if let Some(bg) = background_color {
+                state.settings.background_color = bg;
+            }
+            Ok((
+                format!(
+                    "Updated settings ({}x{} @ {}fps)",
+                    state.settings.width, state.settings.height, state.settings.fps
+                ),
+                None,
+            ))
+        }
+        Command::RegisterAsset { asset } => {
+            let id = asset.id.clone();
+            let name = asset.name.clone();
+            if let Some(existing) = state.assets.iter_mut().find(|a| a.id == id) {
+                *existing = asset;
+            } else {
+                state.assets.push(asset);
+            }
+            Ok((format!("Imported '{}'", name), Some(id)))
+        }
+        Command::RemoveAsset { asset_id } => {
+            let idx = state
+                .assets
+                .iter()
+                .position(|a| a.id == asset_id)
+                .ok_or_else(|| CoreError::AssetNotFound(asset_id.clone()))?;
+            let removed = state.assets.remove(idx);
+            let mut removed_clip_ids = Vec::new();
+            state.clips.retain(|c| {
+                let matches_asset = matches!(
+                    &c.kind,
+                    ClipKind::Media { asset_id: aid, .. } if aid == &asset_id
+                );
+                if matches_asset {
+                    removed_clip_ids.push(c.id.clone());
+                }
+                !matches_asset
+            });
+            if let Some(sel) = &state.selected_clip_id {
+                if removed_clip_ids.contains(sel) {
+                    state.selected_clip_id = None;
+                }
+            }
+            Ok((
+                format!(
+                    "Removed '{}' ({} timeline clips removed)",
+                    removed.name,
+                    removed_clip_ids.len()
+                ),
+                None,
+            ))
+        }
+        Command::UpdateAssetProxy {
+            asset_id,
+            proxy_path,
+        } => {
+            let asset = state
+                .assets
+                .iter_mut()
+                .find(|a| a.id == asset_id)
+                .ok_or_else(|| CoreError::AssetNotFound(asset_id.clone()))?;
+            asset.proxy_path = proxy_path;
+            asset.proxy_ready = true;
+            Ok((format!("Proxy ready for '{}'", asset.name), None))
+        }
+        Command::UpdateAssetThumbnail {
+            asset_id,
+            thumbnail_path,
+        } => {
+            let asset = state
+                .assets
+                .iter_mut()
+                .find(|a| a.id == asset_id)
+                .ok_or_else(|| CoreError::AssetNotFound(asset_id.clone()))?;
+            asset.thumbnail_path = Some(thumbnail_path);
+            Ok((format!("Thumbnail ready for '{}'", asset.name), None))
+        }
+        Command::UpdateAssetWaveform {
+            asset_id,
+            waveform_peaks,
+        } => {
+            let asset = state
+                .assets
+                .iter_mut()
+                .find(|a| a.id == asset_id)
+                .ok_or_else(|| CoreError::AssetNotFound(asset_id.clone()))?;
+            asset.waveform_peaks = waveform_peaks;
+            Ok((format!("Waveform ready for '{}'", asset.name), None))
+        }
+        Command::AddTrack { name, kind } => {
+            let id = format!("track_{}", Uuid::new_v4().simple());
+            state.tracks.push(Track {
+                id: id.clone(),
+                name: name.clone(),
+                kind,
+                muted: false,
+                locked: false,
+                visible: true,
+            });
+            Ok((format!("Added track '{}'", name), Some(id)))
+        }
+        Command::ToggleTrackMute { track_id } => {
+            let track = state
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
+            track.muted = !track.muted;
+            Ok((
+                format!(
+                    "{} track '{}'",
+                    if track.muted { "Muted" } else { "Unmuted" },
+                    track.name
+                ),
+                None,
+            ))
+        }
+        Command::ToggleTrackLock { track_id } => {
+            let track = state
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
+            track.locked = !track.locked;
+            Ok((
+                format!(
+                    "{} track '{}'",
+                    if track.locked { "Locked" } else { "Unlocked" },
+                    track.name
+                ),
+                None,
+            ))
+        }
+        Command::AddMediaClip {
+            track_id,
+            asset_id,
+            start_sec,
+            duration_sec,
+            source_start_sec,
+            name,
+        } => {
+            ensure_track_unlocked(state, &track_id)?;
+            let asset = state
+                .asset_by_id(&asset_id)
+                .ok_or_else(|| CoreError::AssetNotFound(asset_id.clone()))?
+                .clone();
+            let src_start = source_start_sec.unwrap_or(0.0).max(0.0);
+            let default_dur = if asset.kind == MediaKind::Image {
+                4.0
+            } else {
+                (asset.duration_sec - src_start).max(0.2)
+            };
+            let dur = duration_sec.unwrap_or(default_dur).clamp(0.1, 7200.0);
+            let clip_id = format!("clip_{}", Uuid::new_v4().simple());
+            let clip_name = name.unwrap_or_else(|| asset.name.clone());
+            state.clips.push(Clip {
+                id: clip_id.clone(),
+                track_id,
+                name: clip_name.clone(),
+                start_sec: start_sec.max(0.0),
+                duration_sec: dur,
+                kind: ClipKind::Media {
+                    asset_id,
+                    source_start_sec: src_start,
+                    speed: 1.0,
+                    reversed: false,
+                    volume: 1.0,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                },
+                transform: Transform::default(),
+                color: ColorGrade::default(),
+                chroma_key: ChromaKey::default(),
+                mask: MaskConfig::default(),
+                transition_out: None,
+                keyframes: Vec::new(),
+            });
+            state.selected_clip_id = Some(clip_id.clone());
+            Ok((format!("Added clip '{}'", clip_name), Some(clip_id)))
+        }
+        Command::AddTextClip {
+            track_id,
+            content,
+            start_sec,
+            duration_sec,
+            font_size,
+            color,
+            bg_color,
+            animation,
+        } => {
+            ensure_track_unlocked(state, &track_id)?;
+            let clip_id = format!("txt_{}", Uuid::new_v4().simple());
+            let label = content.chars().take(24).collect::<String>();
+            state.clips.push(Clip {
+                id: clip_id.clone(),
+                track_id,
+                name: if label.is_empty() {
+                    "Text".to_string()
+                } else {
+                    label
+                },
+                start_sec: start_sec.max(0.0),
+                duration_sec: duration_sec.clamp(0.2, 3600.0),
+                kind: ClipKind::Text {
+                    content: content.clone(),
+                    font_family: "Inter".to_string(),
+                    font_size: font_size.unwrap_or(54.0).clamp(10.0, 240.0),
+                    color: color.unwrap_or_else(|| "#FFFFFF".to_string()),
+                    stroke_color: "#000000".to_string(),
+                    stroke_width: 2.0,
+                    bg_color,
+                    animation: animation.unwrap_or_else(|| "none".to_string()),
+                },
+                transform: Transform::default(),
+                color: ColorGrade::default(),
+                chroma_key: ChromaKey::default(),
+                mask: MaskConfig::default(),
+                transition_out: None,
+                keyframes: Vec::new(),
+            });
+            state.selected_clip_id = Some(clip_id.clone());
+            Ok((format!("Added text '{}'", content), Some(clip_id)))
+        }
+        Command::AddEffectClip {
+            track_id,
+            effect_id,
+            name,
+            start_sec,
+            duration_sec,
+            intensity,
+            params,
+        } => {
+            ensure_track_unlocked(state, &track_id)?;
+            let clip_id = format!("fx_{}", Uuid::new_v4().simple());
+            state.clips.push(Clip {
+                id: clip_id.clone(),
+                track_id,
+                name: name.clone(),
+                start_sec: start_sec.max(0.0),
+                duration_sec: duration_sec.clamp(0.2, 3600.0),
+                kind: ClipKind::Effect {
+                    effect_id,
+                    intensity: intensity.unwrap_or(0.8).clamp(0.0, 2.0),
+                    params,
+                },
+                transform: Transform::default(),
+                color: ColorGrade::default(),
+                chroma_key: ChromaKey::default(),
+                mask: MaskConfig::default(),
+                transition_out: None,
+                keyframes: Vec::new(),
+            });
+            state.selected_clip_id = Some(clip_id.clone());
+            Ok((format!("Added effect '{}'", name), Some(clip_id)))
+        }
+        Command::MoveClip {
+            clip_id,
+            track_id,
+            start_sec,
+        } => {
+            if let Some(ref tid) = track_id {
+                ensure_track_unlocked(state, tid)?;
+            }
+            let current_track = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .track_id
+                .clone();
+            ensure_track_unlocked(state, &current_track)?;
+
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            if let Some(tid) = track_id {
+                clip.track_id = tid;
+            }
+            clip.start_sec = start_sec.max(0.0);
+            Ok((format!("Moved '{}' to {:.2}s", clip.name, clip.start_sec), None))
+        }
+        Command::TrimClipStart { clip_id, delta_sec } => {
+            let clip_copy = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .clone();
+            ensure_track_unlocked(state, &clip_copy.track_id)?;
+
+            let asset_info = match &clip_copy.kind {
+                ClipKind::Media { asset_id, .. } => state.asset_by_id(asset_id).cloned(),
+                _ => None,
+            };
+
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+
+            let max_delta = clip.duration_sec - 0.2;
+            let mut applied = delta_sec.clamp(-clip.start_sec, max_delta);
+
+            if let ClipKind::Media {
+                ref mut source_start_sec,
+                speed,
+                ..
+            } = clip.kind
+            {
+                let is_image = asset_info
+                    .as_ref()
+                    .map(|a| a.kind == MediaKind::Image)
+                    .unwrap_or(false);
+                if !is_image {
+                    let min_delta = -(*source_start_sec / speed.max(0.1));
+                    applied = applied.max(min_delta);
+                    *source_start_sec = (*source_start_sec + applied * speed).max(0.0);
+                }
+            }
+
+            clip.start_sec = (clip.start_sec + applied).max(0.0);
+            clip.duration_sec = (clip.duration_sec - applied).max(0.2);
+            Ok((format!("Trimmed start of '{}'", clip.name), None))
+        }
+        Command::TrimClipEnd { clip_id, delta_sec } => {
+            let clip_copy = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .clone();
+            ensure_track_unlocked(state, &clip_copy.track_id)?;
+
+            let max_dur = match &clip_copy.kind {
+                ClipKind::Media {
+                    asset_id,
+                    source_start_sec,
+                    speed,
+                    ..
+                } => match state.asset_by_id(asset_id) {
+                    Some(a) if a.kind != MediaKind::Image => {
+                        ((a.duration_sec - *source_start_sec) / speed.max(0.1)).max(0.2)
+                    }
+                    _ => 7200.0,
+                },
+                _ => 7200.0,
+            };
+
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            clip.duration_sec = (clip.duration_sec + delta_sec).clamp(0.2, max_dur);
+            Ok((
+                format!("Resized '{}' to {:.2}s", clip.name, clip.duration_sec),
+                None,
+            ))
+        }
+        Command::SplitClip { clip_id, at_sec } => {
+            let orig = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .clone();
+            ensure_track_unlocked(state, &orig.track_id)?;
+
+            let offset = at_sec - orig.start_sec;
+            if offset <= 0.1 || offset >= orig.duration_sec - 0.1 {
+                return Err(CoreError::InvalidOperation(
+                    "split point must be inside the clip".into(),
+                ));
+            }
+
+            let right_id = format!("clip_{}", Uuid::new_v4().simple());
+            let mut right = orig.clone();
+            right.id = right_id.clone();
+            right.start_sec = at_sec;
+            right.duration_sec = orig.duration_sec - offset;
+            if let ClipKind::Media {
+                ref mut source_start_sec,
+                speed,
+                ..
+            } = right.kind
+            {
+                *source_start_sec += offset * speed;
+            }
+            right.keyframes = orig
+                .keyframes
+                .iter()
+                .filter(|k| k.time_sec >= offset)
+                .map(|k| Keyframe {
+                    time_sec: k.time_sec - offset,
+                    ..k.clone()
+                })
+                .collect();
+
+            if let Some(left) = state.clips.iter_mut().find(|c| c.id == clip_id) {
+                left.duration_sec = offset;
+                left.transition_out = None;
+                left.keyframes.retain(|k| k.time_sec <= offset);
+            }
+
+            state.clips.push(right);
+            state.selected_clip_id = Some(right_id.clone());
+            Ok((format!("Split '{}' at {:.2}s", orig.name, at_sec), Some(right_id)))
+        }
+        Command::DeleteClip { clip_id } => {
+            let orig = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .clone();
+            ensure_track_unlocked(state, &orig.track_id)?;
+            state.clips.retain(|c| c.id != clip_id);
+            if state.selected_clip_id.as_deref() == Some(clip_id.as_str()) {
+                state.selected_clip_id = None;
+            }
+            Ok((format!("Deleted '{}'", orig.name), None))
+        }
+        Command::DuplicateClip { clip_id } => {
+            let orig = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .clone();
+            ensure_track_unlocked(state, &orig.track_id)?;
+            let new_id = format!("clip_{}", Uuid::new_v4().simple());
+            let mut copy = orig.clone();
+            copy.id = new_id.clone();
+            copy.start_sec = orig.end_sec();
+            copy.name = format!("{} (Copy)", orig.name);
+            state.clips.push(copy);
+            state.selected_clip_id = Some(new_id.clone());
+            Ok((format!("Duplicated '{}'", orig.name), Some(new_id)))
+        }
+        Command::SetClipSpeed {
+            clip_id,
+            speed,
+            reversed,
+        } => {
+            let clip_copy = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .clone();
+            ensure_track_unlocked(state, &clip_copy.track_id)?;
+            let safe_speed = speed.clamp(0.1, 10.0);
+
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            if let ClipKind::Media {
+                speed: ref mut old_speed,
+                reversed: ref mut rev,
+                ..
+            } = clip.kind
+            {
+                let ratio = *old_speed / safe_speed;
+                *old_speed = safe_speed;
+                if let Some(r) = reversed {
+                    *rev = r;
+                }
+                clip.duration_sec = (clip.duration_sec * ratio).clamp(0.2, 7200.0);
+                Ok((format!("Set '{}' speed to {:.2}x", clip.name, safe_speed), None))
+            } else {
+                Err(CoreError::InvalidOperation("speed only applies to media clips".into()))
+            }
+        }
+        Command::SetClipAudio {
+            clip_id,
+            volume,
+            fade_in_sec,
+            fade_out_sec,
+        } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            if let ClipKind::Media {
+                volume: ref mut v,
+                fade_in_sec: ref mut fi,
+                fade_out_sec: ref mut fo,
+                ..
+            } = clip.kind
+            {
+                if let Some(val) = volume {
+                    *v = val.clamp(0.0, 2.0);
+                }
+                if let Some(val) = fade_in_sec {
+                    *fi = val.clamp(0.0, 10.0);
+                }
+                if let Some(val) = fade_out_sec {
+                    *fo = val.clamp(0.0, 10.0);
+                }
+                Ok((format!("Updated audio for '{}'", clip.name), None))
+            } else {
+                Err(CoreError::InvalidOperation("audio settings only apply to media clips".into()))
+            }
+        }
+        Command::SetClipTransform { clip_id, transform } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            clip.transform = transform;
+            Ok((format!("Updated transform for '{}'", clip.name), None))
+        }
+        Command::SetClipColor { clip_id, color } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            clip.color = color;
+            Ok((format!("Updated color grade for '{}'", clip.name), None))
+        }
+        Command::SetClipChromaKey {
+            clip_id,
+            chroma_key,
+        } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            clip.chroma_key = chroma_key;
+            Ok((format!("Updated chroma key for '{}'", clip.name), None))
+        }
+        Command::SetClipMask { clip_id, mask } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            clip.mask = mask;
+            Ok((format!("Updated mask for '{}'", clip.name), None))
+        }
+        Command::SetClipTransition {
+            clip_id,
+            transition,
+        } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            let label = transition
+                .as_ref()
+                .map(|t| t.transition_id.clone())
+                .unwrap_or_else(|| "none".to_string());
+            clip.transition_out = transition;
+            Ok((format!("Set transition '{}' on '{}'", label, clip.name), None))
+        }
+        Command::UpsertKeyframe { clip_id, keyframe } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            let t = keyframe.time_sec.clamp(0.0, clip.duration_sec);
+            let mut kf = keyframe;
+            kf.time_sec = t;
+            if let Some(existing) = clip
+                .keyframes
+                .iter_mut()
+                .find(|k| (k.time_sec - t).abs() < 0.05)
+            {
+                *existing = kf;
+            } else {
+                clip.keyframes.push(kf);
+                clip.keyframes
+                    .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            }
+            Ok((format!("Set keyframe on '{}' at {:.2}s", clip.name, t), None))
+        }
+        Command::RemoveKeyframe { clip_id, time_sec } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            clip.keyframes.retain(|k| (k.time_sec - time_sec).abs() >= 0.05);
+            Ok((format!("Removed keyframe on '{}'", clip.name), None))
+        }
+        Command::UpdateTextClip {
+            clip_id,
+            content,
+            font_family,
+            font_size,
+            color,
+            stroke_color,
+            stroke_width,
+            bg_color,
+            animation,
+        } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            if let ClipKind::Text {
+                content: ref mut c,
+                font_family: ref mut ff,
+                font_size: ref mut fs,
+                color: ref mut col,
+                stroke_color: ref mut sc,
+                stroke_width: ref mut sw,
+                bg_color: ref mut bg,
+                animation: ref mut anim,
+            } = clip.kind
+            {
+                if let Some(v) = content {
+                    *c = v.clone();
+                    clip.name = v.chars().take(24).collect();
+                }
+                if let Some(v) = font_family {
+                    *ff = v;
+                }
+                if let Some(v) = font_size {
+                    *fs = v.clamp(10.0, 240.0);
+                }
+                if let Some(v) = color {
+                    *col = v;
+                }
+                if let Some(v) = stroke_color {
+                    *sc = v;
+                }
+                if let Some(v) = stroke_width {
+                    *sw = v.clamp(0.0, 16.0);
+                }
+                if let Some(v) = bg_color {
+                    *bg = v;
+                }
+                if let Some(v) = animation {
+                    *anim = v;
+                }
+                Ok((format!("Updated text clip '{}'", clip.name), None))
+            } else {
+                Err(CoreError::InvalidOperation("not a text clip".into()))
+            }
+        }
+        Command::UpdateEffectClip {
+            clip_id,
+            effect_id,
+            intensity,
+            params,
+        } => {
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            if let ClipKind::Effect {
+                effect_id: ref mut eid,
+                intensity: ref mut inten,
+                params: ref mut p,
+            } = clip.kind
+            {
+                if let Some(v) = effect_id {
+                    *eid = v;
+                }
+                if let Some(v) = intensity {
+                    *inten = v.clamp(0.0, 2.0);
+                }
+                if let Some(v) = params {
+                    *p = v;
+                }
+                Ok((format!("Updated effect '{}'", clip.name), None))
+            } else {
+                Err(CoreError::InvalidOperation("not an effect clip".into()))
+            }
+        }
+        Command::SetPlayhead { sec } => {
+            let max_t = state.total_duration_sec().max(0.0);
+            state.playhead_sec = sec.clamp(0.0, max_t.max(sec.max(0.0)));
+            Ok((format!("Playhead {:.2}s", state.playhead_sec), None))
+        }
+        Command::SetZoom { px_per_sec } => {
+            state.zoom_px_per_sec = px_per_sec.clamp(0.2, 280.0);
+            Ok((format!("Zoom {:.1} px/s", state.zoom_px_per_sec), None))
+        }
+        Command::SelectClip { clip_id } => {
+            state.selected_clip_id = clip_id;
+            Ok(("Updated selection".to_string(), None))
+        }
+        Command::Batch { .. }
+        | Command::Undo
+        | Command::Redo
+        | Command::UndoLastAiAction => {
+            Err(CoreError::InvalidOperation("meta-command cannot be nested".into()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_video_asset() -> MediaAsset {
+        MediaAsset {
+            id: "asset_1".into(),
+            path: "C:/media/sample.mp4".into(),
+            name: "sample.mp4".into(),
+            kind: MediaKind::Video,
+            duration_sec: 12.0,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_audio: true,
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            thumbnail_path: None,
+            proxy_path: None,
+            proxy_ready: false,
+            waveform_peaks: vec![],
+        }
+    }
+
+    #[test]
+    fn command_bus_split_trim_and_ai_batch_undo() {
+        let mut engine = EditorEngine::new("Test Cut");
+
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::RegisterAsset {
+                    asset: sample_video_asset(),
+                },
+            )
+            .unwrap();
+
+        let added = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddMediaClip {
+                    track_id: "track_video_1".into(),
+                    asset_id: "asset_1".into(),
+                    start_sec: 0.0,
+                    duration_sec: Some(10.0),
+                    source_start_sec: Some(0.0),
+                    name: None,
+                },
+            )
+            .unwrap();
+        let clip_id = added.created_id.unwrap();
+        assert_eq!(engine.state().clips.len(), 1);
+
+        // AI performs a batch: split clip, extend effect, add text
+        let ai_actor = Actor::Ai {
+            client: Some("test-agent".into()),
+        };
+        engine
+            .dispatch(
+                ai_actor,
+                Command::Batch {
+                    label: "AI rough cut & polish".into(),
+                    commands: vec![
+                        Command::SplitClip {
+                            clip_id: clip_id.clone(),
+                            at_sec: 4.0,
+                        },
+                        Command::AddEffectClip {
+                            track_id: "track_effect_1".into(),
+                            effect_id: "rgb_glitch".into(),
+                            name: "RGB Glitch".into(),
+                            start_sec: 3.5,
+                            duration_sec: 5.0,
+                            intensity: Some(0.9),
+                            params: BTreeMap::new(),
+                        },
+                        Command::AddTextClip {
+                            track_id: "track_text_1".into(),
+                            content: "INTRO".into(),
+                            start_sec: 0.5,
+                            duration_sec: 3.0,
+                            font_size: Some(64.0),
+                            color: None,
+                            bg_color: None,
+                            animation: Some("pop".into()),
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+
+        assert_eq!(engine.state().clips.len(), 4);
+        assert!(engine.can_undo_ai());
+
+        // Single UndoLastAiAction reverts the entire AI batch while keeping the human's clip
+        engine
+            .dispatch(Actor::Human, Command::UndoLastAiAction)
+            .unwrap();
+        assert_eq!(engine.state().clips.len(), 1);
+        assert!((engine.state().clips[0].duration_sec - 10.0).abs() < 0.001);
+        assert!(!engine.can_undo_ai());
+    }
+
+    #[test]
+    fn extend_effect_and_text_freely_beyond_video() {
+        let mut engine = EditorEngine::new("Extend Test");
+        let fx = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddEffectClip {
+                    track_id: "track_effect_1".into(),
+                    effect_id: "bloom".into(),
+                    name: "Cinema Bloom".into(),
+                    start_sec: 1.0,
+                    duration_sec: 3.0,
+                    intensity: Some(0.8),
+                    params: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let fx_id = fx.created_id.unwrap();
+
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::TrimClipEnd {
+                    clip_id: fx_id.clone(),
+                    delta_sec: 15.0,
+                },
+            )
+            .unwrap();
+        assert!((engine.state().clip_by_id(&fx_id).unwrap().duration_sec - 18.0).abs() < 0.001);
+
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::TrimClipStart {
+                    clip_id: fx_id.clone(),
+                    delta_sec: -0.5,
+                },
+            )
+            .unwrap();
+        let updated = engine.state().clip_by_id(&fx_id).unwrap();
+        assert!((updated.start_sec - 0.5).abs() < 0.001);
+        assert!((updated.duration_sec - 18.5).abs() < 0.001);
+    }
+}

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cadence</title>
+    <style>
+      #boot-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 999;
+        background: #101114;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
+      }
+      #boot-splash.is-hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #boot-bar {
+        width: 148px;
+        height: 3px;
+        background: rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+        border-radius: 999px;
+      }
+      #boot-bar::after {
+        content: "";
+        display: block;
+        width: 45%;
+        height: 100%;
+        border-radius: 999px;
+        background: #a7e8b5;
+        animation: bootSlide 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+      @keyframes bootSlide {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(260%); }
+      }
+    </style>
+  </head>
+  <body class="bg-[#101114] text-[#F0F2F5] antialiased selection:bg-[#A7E8B5]/30 selection:text-white">
+    <div id="boot-splash">
+      <svg viewBox="0 0 28 28" width="30" height="30" fill="none" aria-hidden="true">
+        <path
+          d="M19.5 7.8A7.8 7.8 0 1 0 19.5 20.2"
+          stroke="#A89EE8"
+          stroke-width="2.4"
+          stroke-linecap="round"
+        />
+        <polygon points="14.5,10.2 21.2,14 14.5,17.8" fill="#A7E8B5" />
+      </svg>
+      <div style="font-size: 12px; font-weight: 500; letter-spacing: 0.08em; color: #ececef; text-transform: uppercase;">
+        Cadence
+      </div>
+      <div id="boot-bar"></div>
+    </div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

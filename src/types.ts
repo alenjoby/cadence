@@ -1,0 +1,207 @@
+export type Actor =
+  | { type: "human" }
+  | { type: "ai"; client?: string | null };
+
+export type MediaKind = "video" | "image" | "audio";
+export type TrackKind = "video" | "overlay" | "text" | "effect" | "audio";
+
+export interface MediaAsset {
+  id: string;
+  path: string;
+  name: string;
+  kind: MediaKind;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  has_audio: boolean;
+  video_codec?: string | null;
+  audio_codec?: string | null;
+  thumbnail_path?: string | null;
+  proxy_path?: string | null;
+  proxy_ready: boolean;
+  waveform_peaks?: number[];
+}
+
+export interface Track {
+  id: string;
+  name: string;
+  kind: TrackKind;
+  muted: boolean;
+  locked: boolean;
+  visible: boolean;
+}
+
+export interface Transform {
+  x: number;
+  y: number;
+  scale: number;
+  rotation_deg: number;
+  flip_h: boolean;
+  flip_v: boolean;
+  opacity: number;
+  blend_mode: string;
+}
+
+export interface ColorGrade {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  exposure: number;
+  temperature: number;
+  tint: number;
+  vignette: number;
+  sharpen: number;
+  lut_path?: string | null;
+  lut_intensity: number;
+}
+
+export interface ChromaKey {
+  enabled: boolean;
+  key_color: string;
+  similarity: number;
+  smoothness: number;
+  spill_suppression: number;
+}
+
+export interface MaskConfig {
+  shape: string;
+  center_x: number;
+  center_y: number;
+  width: number;
+  height: number;
+  rotation_deg: number;
+  feather: number;
+  invert: boolean;
+}
+
+export interface TransitionSpec {
+  transition_id: string;
+  duration_sec: number;
+  params: Record<string, number>;
+}
+
+export interface Keyframe {
+  time_sec: number;
+  x: number;
+  y: number;
+  scale: number;
+  rotation_deg: number;
+  opacity: number;
+  easing: string;
+}
+
+export type ClipKind =
+  | {
+      type: "media";
+      asset_id: string;
+      source_start_sec: number;
+      speed: number;
+      reversed: boolean;
+      volume: number;
+      fade_in_sec: number;
+      fade_out_sec: number;
+    }
+  | {
+      type: "text";
+      content: string;
+      font_family: string;
+      font_size: number;
+      color: string;
+      stroke_color: string;
+      stroke_width: number;
+      bg_color?: string | null;
+      animation: string;
+    }
+  | {
+      type: "effect";
+      effect_id: string;
+      intensity: number;
+      params: Record<string, number>;
+    };
+
+export interface Clip {
+  id: string;
+  track_id: string;
+  name: string;
+  start_sec: number;
+  duration_sec: number;
+  kind: ClipKind;
+  transform: Transform;
+  color: ColorGrade;
+  chroma_key: ChromaKey;
+  mask: MaskConfig;
+  transition_out?: TransitionSpec | null;
+  keyframes: Keyframe[];
+}
+
+export interface ProjectSettings {
+  width: number;
+  height: number;
+  fps: number;
+  background_color: string;
+}
+
+export interface ActionLogEntry {
+  id: string;
+  timestamp: string;
+  actor: Actor;
+  command_name: string;
+  summary: string;
+  batch_id?: string | null;
+}
+
+export interface ProjectState {
+  id: string;
+  name: string;
+  revision: number;
+  playhead_sec: number;
+  zoom_px_per_sec: number;
+  selected_clip_id?: string | null;
+  settings: ProjectSettings;
+  assets: MediaAsset[];
+  tracks: Track[];
+  clips: Clip[];
+}
+
+export interface StateEnvelope {
+  state: ProjectState;
+  can_undo: boolean;
+  can_redo: boolean;
+  can_undo_ai: boolean;
+  action_log: ActionLogEntry[];
+}
+
+export interface AiConnectionInfo {
+  http_endpoint: string;
+  mcp_http_endpoint: string;
+  ws_endpoint: string;
+  mcp_binary_hint: string;
+  ffmpeg_version?: string | null;
+  ffprobe_version?: string | null;
+  claude_mcp_config: Record<string, unknown>;
+}
+
+export interface StartExportRequest {
+  output_path: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  crf?: number;
+}
+
+export interface StartExportResponse {
+  job_id: string;
+  output_path: string;
+  width: number;
+  height: number;
+  fps: number;
+  total_frames: number;
+  duration_sec: number;
+}
+
+export interface FinishExportResponse {
+  output_path: string;
+  size_bytes: number;
+  frames_written: number;
+}

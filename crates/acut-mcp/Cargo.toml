@@ -1,0 +1,13 @@
+[package]
+name = "acut-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+acut-core = { path = "../acut-core" }
+acut-server = { path = "../acut-server" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
