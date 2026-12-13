@@ -299,14 +299,21 @@ pub fn detect_scenes(path: impl AsRef<Path>, threshold: f64) -> Result<SceneAnal
     let thresh = threshold.clamp(0.05, 0.95);
     let filter = format!("select='gt(scene,{:.3})',showinfo", thresh);
 
+    // `-fps_mode` replaces the legacy `-vsync` flag (removed in newer FFmpeg releases).
     let output = ProcessCommand::new("ffmpeg")
-        .args(["-i"])
+        .args(["-hide_banner", "-nostats", "-i"])
         .arg(p)
-        .args(["-an", "-vf", &filter, "-vsync", "vfr", "-f", "null", "-"])
+        .args(["-an", "-vf", &filter, "-fps_mode", "vfr", "-f", "null", "-"])
         .output()
         .map_err(|e| MediaError::FfmpegFailed(format!("could not spawn ffmpeg: {}", e)))?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(MediaError::FfmpegFailed(format!(
+            "scene detection failed: {}",
+            stderr.lines().rev().take(4).collect::<Vec<_>>().join(" | ")
+        )));
+    }
     let mut cuts: Vec<f64> = Vec::new();
     for line in stderr.lines() {
         if !line.contains("pts_time:") {
