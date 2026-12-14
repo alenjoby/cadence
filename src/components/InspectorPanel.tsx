@@ -21,7 +21,7 @@ import {
   User,
   Waveform,
 } from "@phosphor-icons/react";
-import { pickLutFilePath, thumbUrl } from "../api";
+import { fetchSystemFonts, pickLutFilePath, thumbUrl } from "../api";
 import { EFFECT_CATALOG } from "../engine/effectsCatalog";
 import { BUILTIN_LUTS } from "../engine/lutParser";
 import { playheadClock } from "../engine/playheadClock";
@@ -32,6 +32,8 @@ import type {
   ChromaKey,
   Clip,
   ColorGrade,
+  HslAdjust,
+  HslMixer,
   Keyframe,
   LocalAdjustment,
   MaskConfig,
@@ -79,9 +81,36 @@ function defaultMaskGeometry(kind: MaskGeometry["kind"]): MaskGeometry {
 
 const BLEND_MODES = ["normal", "screen", "multiply", "overlay", "lighten", "darken"];
 const MASK_SHAPES = ["none", "circle", "rectangle", "split", "filmstrip", "heart"];
+const HSL_CHANNELS: { key: keyof HslMixer; label: string; color: string }[] = [
+  { key: "red", label: "Red", color: "#E24B4B" },
+  { key: "orange", label: "Orange", color: "#E88B3A" },
+  { key: "yellow", label: "Yellow", color: "#DFC341" },
+  { key: "green", label: "Green", color: "#4CAF6A" },
+  { key: "aqua", label: "Aqua", color: "#42B5B8" },
+  { key: "blue", label: "Blue", color: "#4E82E0" },
+  { key: "purple", label: "Purple", color: "#8B5CE0" },
+  { key: "magenta", label: "Magenta", color: "#D654A8" },
+];
+
+function emptyHslMixer(): HslMixer {
+  const z = (): HslAdjust => ({ hue: 0, sat: 0, lum: 0 });
+  return {
+    red: z(),
+    orange: z(),
+    yellow: z(),
+    green: z(),
+    aqua: z(),
+    blue: z(),
+    purple: z(),
+    magenta: z(),
+  };
+}
+
 const FONT_FAMILIES = ["IBM Plex Sans", "Inter", "Georgia", "IBM Plex Mono", "Impact"];
 const TEXT_ANIMATIONS = [
   { id: "none", label: "None" },
+  { id: "editorial_fade", label: "Editorial Fade" },
+  { id: "cinematic_tracking", label: "Cinema Track" },
   { id: "fade", label: "Fade In" },
   { id: "pop", label: "Pop" },
   { id: "slide_up", label: "Slide Up" },
@@ -90,7 +119,6 @@ const TEXT_ANIMATIONS = [
   { id: "karaoke_highlight", label: "Karaoke Sweep" },
   { id: "wave", label: "Wave" },
   { id: "glitch_text", label: "Glitch Text" },
-  { id: "cinematic_tracking", label: "Cinema Track" },
 ];
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) => {
@@ -106,7 +134,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
   const patchClipOptimistic = useStudioStore((s) => s.patchClipOptimistic);
   const chatSending = useStudioStore((s) => s.chatSending);
   const [lutCategory, setLutCategory] = useState<string>("All");
+  const [activeHslKey, setActiveHslKey] = useState<keyof HslMixer>("green");
+  const [systemFonts, setSystemFonts] = useState<string[]>(FONT_FAMILIES);
+  const [fontSearch, setFontSearch] = useState<string>("");
   const prevMaskCountRef = useRef<number>(0);
+
+  useEffect(() => {
+    fetchSystemFonts().then((list) => {
+      if (list.length > 0) setSystemFonts(list);
+    });
+  }, []);
   const beatMarkers = useStudioStore((s) => s.beatMarkers);
   const setBeatMarkers = useStudioStore((s) => s.setBeatMarkers);
   const lastBpm = useStudioStore((s) => s.lastBpm);
@@ -631,6 +668,105 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
           <StudioSlider label="Vibrance" info="Boosts muted tones gently without oversaturating skin tones." value={clip.color.vibrance ?? 0} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ vibrance: v })} onChange={(v) => updateColor({ vibrance: v })} />
           <StudioSlider label="Saturation" info="Uniformly scales overall color intensity (-1.00 = B&W)." value={clip.color.saturation} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ saturation: v })} onChange={(v) => updateColor({ saturation: v })} />
         </div>
+
+        {/* 8-Channel Adobe Lightroom HSL Color Mixer */}
+        {(() => {
+          const hsl: HslMixer = clip.color.hsl ?? emptyHslMixer();
+          const cur: HslAdjust = hsl[activeHslKey] ?? { hue: 0, sat: 0, lum: 0 };
+          const patchHsl = (patch: Partial<HslAdjust>, commit: boolean) => {
+            const nextHsl: HslMixer = {
+              ...emptyHslMixer(),
+              ...hsl,
+              [activeHslKey]: { ...cur, ...patch },
+            };
+            if (commit) updateColor({ hsl: nextHsl });
+            else previewColor({ hsl: nextHsl });
+          };
+          return (
+            <div className="space-y-2.5 pb-3 border-b border-[var(--border-subtle)]">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Color Mixer (HSL)
+                  </span>
+                  <InfoTip
+                    title="8-Channel HSL Color Mixer"
+                    description="Shift Hue, Saturation, and Luminance per individual color range (e.g. shift Greens toward dark emerald, warm Yellows into ochre)."
+                    size={11}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => patchHsl({ hue: 0, sat: 0, lum: 0 }, true)}
+                  className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  Reset {activeHslKey}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-1">
+                {HSL_CHANNELS.map((ch) => {
+                  const vals = hsl[ch.key];
+                  const modified =
+                    vals &&
+                    (Math.abs(vals.hue) > 0.01 ||
+                      Math.abs(vals.sat) > 0.01 ||
+                      Math.abs(vals.lum) > 0.01);
+                  const active = activeHslKey === ch.key;
+                  return (
+                    <button
+                      key={ch.key}
+                      type="button"
+                      onClick={() => setActiveHslKey(ch.key)}
+                      title={ch.label}
+                      className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform ${
+                        active ? "ring-2 ring-white scale-110" : "opacity-80 hover:opacity-100"
+                      }`}
+                      style={{ backgroundColor: ch.color }}
+                    >
+                      {modified && <span className="w-1.5 h-1.5 rounded-full bg-white shadow" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <StudioSlider
+                label={`${HSL_CHANNELS.find((c) => c.key === activeHslKey)?.label} Hue`}
+                info="Rotates this color band toward neighboring hues."
+                value={cur.hue}
+                defaultValue={0}
+                min={-1}
+                max={1}
+                step={0.02}
+                bipolar
+                onPreviewChange={(v) => patchHsl({ hue: v }, false)}
+                onChange={(v) => patchHsl({ hue: v }, true)}
+              />
+              <StudioSlider
+                label={`${HSL_CHANNELS.find((c) => c.key === activeHslKey)?.label} Saturation`}
+                info="Boosts or mutes chroma exclusively for this color band."
+                value={cur.sat}
+                defaultValue={0}
+                min={-1}
+                max={1}
+                step={0.02}
+                bipolar
+                onPreviewChange={(v) => patchHsl({ sat: v }, false)}
+                onChange={(v) => patchHsl({ sat: v }, true)}
+              />
+              <StudioSlider
+                label={`${HSL_CHANNELS.find((c) => c.key === activeHslKey)?.label} Luminance`}
+                info="Brightens or darkens tones in this color band (great for deep emerald foliage or sky)."
+                value={cur.lum}
+                defaultValue={0}
+                min={-1}
+                max={1}
+                step={0.02}
+                bipolar
+                onPreviewChange={(v) => patchHsl({ lum: v }, false)}
+                onChange={(v) => patchHsl({ lum: v }, true)}
+              />
+            </div>
+          );
+        })()}
 
         <div className="space-y-2.5">
           <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Presence &amp; Finish</div>
@@ -1364,27 +1500,54 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
         </div>
 
         <div className="space-y-1.5">
-          <div className="flex items-center gap-1.5">
-            <label className="text-[11.5px] text-[var(--text-secondary)]">Font Family</label>
-            <InfoTip title="Typography" description="Select the typeface used for this title clip." />
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <label className="text-[11.5px] text-[var(--text-secondary)]">
+                System Font ({systemFonts.length})
+              </label>
+              <InfoTip
+                title="Installed System Fonts"
+                description="Search and use any font installed on your computer."
+              />
+            </div>
           </div>
-          <select
-            value={tk.font_family || "Geist Variable"}
-            onChange={(e) =>
-              dispatch({
-                command: "update_text_clip",
-                clip_id: clip.id,
-                font_family: e.target.value,
-              })
-            }
-            className="w-full h-8 bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-[7px] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent-border)] focus:outline-none"
-          >
-            {FONT_FAMILIES.map((f) => (
-              <option key={f} value={f}>
-                {f.replace(" Variable", "")}
-              </option>
-            ))}
-          </select>
+          <input
+            type="text"
+            value={fontSearch}
+            onChange={(e) => setFontSearch(e.target.value)}
+            placeholder="Search laptop fonts..."
+            className="w-full h-7 bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-[7px] px-2.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-border)] focus:outline-none"
+          />
+          <div className="max-h-[140px] overflow-y-auto rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-base)] p-1 space-y-0.5">
+            {systemFonts
+              .filter(
+                (f) => !fontSearch.trim() || f.toLowerCase().includes(fontSearch.trim().toLowerCase()),
+              )
+              .map((f) => {
+                const active = (tk.font_family || "IBM Plex Sans") === f;
+                return (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() =>
+                      dispatch({
+                        command: "update_text_clip",
+                        clip_id: clip.id,
+                        font_family: f,
+                      })
+                    }
+                    style={{ fontFamily: `"${f}", sans-serif` }}
+                    className={`w-full text-left px-2 py-1 rounded-[5px] text-[12px] truncate transition-colors ${
+                      active
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {f}
+                  </button>
+                );
+              })}
+          </div>
         </div>
 
         <StudioSlider
@@ -1542,7 +1705,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
   ];
 
   return (
-    <aside className="w-[344px] shrink-0 bg-[var(--bg-surface)] border-l border-[var(--border-subtle)] flex flex-col min-h-0 select-none">
+    <aside className="w-[296px] xl:w-[332px] shrink-0 bg-[var(--bg-surface)] border-l border-[var(--border-subtle)] flex flex-col min-h-0 select-none">
       {/* Top 3-Tab Strip: Inspector | AI Chat | Log */}
       <div className="grid grid-cols-3 h-10 border-b border-[var(--border-subtle)] shrink-0">
         <button

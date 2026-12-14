@@ -80,6 +80,7 @@ interface StudioStore {
   mediaInspectorTab: MediaInspectorTab;
   activeAdjustmentMaskId: string | null;
   showMaskOverlay: boolean;
+  previewQuality: "full" | "proxy";
   showExportModal: boolean;
   showAiModal: boolean;
   showShortcutsModal: boolean;
@@ -115,6 +116,7 @@ interface StudioStore {
   setMediaInspectorTab: (tab: MediaInspectorTab) => void;
   setActiveAdjustmentMaskId: (id: string | null) => void;
   setShowMaskOverlay: (show: boolean) => void;
+  setPreviewQuality: (q: "full" | "proxy") => void;
   patchClipOptimistic: (clipId: string, updater: (clip: Clip) => Clip) => void;
   setShowExportModal: (open: boolean) => void;
   setShowAiModal: (open: boolean) => void;
@@ -158,6 +160,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   mediaInspectorTab: "transform",
   activeAdjustmentMaskId: null,
   showMaskOverlay: true,
+  previewQuality: "full",
   showExportModal: false,
   showAiModal: false,
   showShortcutsModal: false,
@@ -295,6 +298,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   setMediaInspectorTab: (tab) => set({ mediaInspectorTab: tab }),
   setActiveAdjustmentMaskId: (id) => set({ activeAdjustmentMaskId: id }),
   setShowMaskOverlay: (show) => set({ showMaskOverlay: show }),
+  setPreviewQuality: (q) => set({ previewQuality: q }),
   patchClipOptimistic: (clipId, updater) =>
     set((s) => {
       if (!s.envelope) return {};

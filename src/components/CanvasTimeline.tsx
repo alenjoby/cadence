@@ -153,12 +153,16 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
   const beatMarkers = useStudioStore((s) => s.beatMarkers);
   const liveAiStatus = useStudioStore((s) => s.liveAiStatus);
   const dispatch = useStudioStore((s) => s.dispatch);
+  const setMediaInspectorTab = useStudioStore((s) => s.setMediaInspectorTab);
+  const setInspectorMode = useStudioStore((s) => s.setInspectorMode);
+  const notify = useStudioStore((s) => s.notify);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [viewportWidth, setViewportWidth] = useState(900);
   const [scrollSec, setScrollSec] = useState(0);
   const [drag, setDrag] = useState<DragMode | null>(null);
+  const [dropSeam, setDropSeam] = useState<{ clipId: string; x: number; y: number } | null>(null);
   const [hoverCursor, setHoverCursor] = useState<string>("default");
   const dragRef = useRef<DragMode | null>(null);
   dragRef.current = drag;
@@ -470,26 +474,12 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       if (clip.transition_out && rawW > 20 && endX >= 0 && endX <= viewportWidth + 16) {
         const transW = Math.min(rawW * 0.6, Math.max(10, clip.transition_out.duration_sec * pxPerSec));
         ctx.save();
-        ctx.fillStyle = "rgba(167, 232, 181, 0.28)";
+        ctx.fillStyle = "rgba(167, 232, 181, 0.22)";
         ctx.beginPath();
         ctx.moveTo(endX - transW, y + h);
         ctx.lineTo(endX, y + 4);
         ctx.lineTo(endX, y + h);
         ctx.closePath();
-        ctx.fill();
-
-        const cx = endX - 9;
-        const cy = y + h * 0.5;
-        ctx.fillStyle = "#1A1C22";
-        ctx.beginPath();
-        ctx.roundRect(cx - 7, cy - 7, 14, 14, 4);
-        ctx.fill();
-        ctx.strokeStyle = "#A7E8B5";
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-        ctx.fillStyle = "#A7E8B5";
-        ctx.beginPath();
-        ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       }
@@ -514,6 +504,53 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
         }
       }
 
+      ctx.restore();
+    }
+
+    // Centered Transition Bowtie Badges straddling the seam between clips
+    for (const clip of state.clips) {
+      if (!clip.transition_out) continue;
+      const laneIdx = state.tracks.findIndex((t) => t.id === clip.track_id);
+      if (laneIdx < 0) continue;
+      const seamX = timeToX(clip.start_sec + clip.duration_sec);
+      if (seamX < -24 || seamX > viewportWidth + 24) continue;
+      const cy = RULER_H + laneIdx * TRACK_H + TRACK_H * 0.5;
+      const isSel = state.selected_clip_id === clip.id;
+      ctx.save();
+      ctx.fillStyle = isSel ? "#A7E8B5" : "#181A22";
+      ctx.strokeStyle = isSel ? "#FFFFFF" : "#A7E8B5";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(seamX - 13, cy - 10, 26, 20, 6);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = isSel ? "#111E16" : "#A7E8B5";
+      ctx.beginPath();
+      ctx.moveTo(seamX - 7, cy - 5);
+      ctx.lineTo(seamX - 1, cy);
+      ctx.lineTo(seamX - 7, cy + 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(seamX + 7, cy - 5);
+      ctx.lineTo(seamX + 1, cy);
+      ctx.lineTo(seamX + 7, cy + 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Glowing drop-target highlight when dragging a transition onto a cut seam
+    if (dropSeam) {
+      ctx.save();
+      ctx.fillStyle = "rgba(167, 232, 181, 0.25)";
+      ctx.strokeStyle = "#A7E8B5";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(dropSeam.x - 16, dropSeam.y - 13, 32, 26, 8);
+      ctx.fill();
+      ctx.stroke();
       ctx.restore();
     }
 
@@ -625,6 +662,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     scrollSec,
     visibleSec,
     drag,
+    dropSeam,
     timeToX,
     xToTime,
   ]);
@@ -709,6 +747,20 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       onScrubPlayhead(xToTime(x), false);
       setDrag({ kind: "scrub" });
       return;
+    }
+
+    for (const c of state.clips) {
+      if (!c.transition_out) continue;
+      const laneIdx = state.tracks.findIndex((t) => t.id === c.track_id);
+      if (laneIdx < 0) continue;
+      const seamX = timeToX(c.start_sec + c.duration_sec);
+      const cy = RULER_H + laneIdx * TRACK_H + TRACK_H * 0.5;
+      if (Math.abs(x - seamX) <= 14 && Math.abs(y - cy) <= 11) {
+        dispatch({ command: "select_clip", clip_id: c.id });
+        setInspectorMode("inspector");
+        setMediaInspectorTab("transition");
+        return;
+      }
     }
 
     const hit = hitTest(x, y);
@@ -876,6 +928,118 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     setScrollSec(0);
   };
 
+  const findNearestTransitionSeam = (localX: number, localY: number) => {
+    if (!state || localY < RULER_H) return null;
+    const laneIdx = Math.floor((localY - RULER_H) / TRACK_H);
+    const track = state.tracks[laneIdx];
+    if (!track || (track.kind !== "video" && track.kind !== "overlay")) return null;
+    let best: { clipId: string; x: number; y: number; dist: number } | null = null;
+    const cy = RULER_H + laneIdx * TRACK_H + TRACK_H * 0.5;
+    for (const c of state.clips) {
+      if (c.track_id !== track.id || c.kind.type !== "media") continue;
+      const seamX = timeToX(c.start_sec + c.duration_sec);
+      const dist = Math.abs(localX - seamX);
+      if (dist <= 64 && (!best || dist < best.dist)) {
+        best = { clipId: c.id, x: seamX, y: cy, dist };
+      }
+    }
+    return best ? { clipId: best.clipId, x: best.x, y: best.y } : null;
+  };
+
+  const handleDragOverCanvas = (e: React.DragEvent<HTMLCanvasElement>) => {
+    const types = Array.from(e.dataTransfer.types || []);
+    if (
+      !types.includes("application/x-cadence-transition") &&
+      !types.includes("application/x-cadence-effect") &&
+      !types.includes("application/x-cadence-filter")
+    ) {
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (types.includes("application/x-cadence-transition")) {
+      const { x, y } = getLocalCoords(e.clientX, e.clientY);
+      setDropSeam(findNearestTransitionSeam(x, y));
+    } else {
+      setDropSeam(null);
+    }
+  };
+
+  const handleDropCanvas = (e: React.DragEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const { x, y } = getLocalCoords(e.clientX, e.clientY);
+    setDropSeam(null);
+
+    const transRaw = e.dataTransfer.getData("application/x-cadence-transition");
+    if (transRaw) {
+      try {
+        const { id, label } = JSON.parse(transRaw);
+        const seam = findNearestTransitionSeam(x, y);
+        const hit = seam ? null : hitTest(x, y);
+        const targetClipId = seam?.clipId ?? (hit?.clip.kind.type === "media" ? hit.clip.id : null);
+        if (!targetClipId) {
+          notify("Drop transitions near the cut between two video clips.");
+          return;
+        }
+        dispatch({
+          command: "set_clip_transition",
+          clip_id: targetClipId,
+          transition: { transition_id: id, duration_sec: 0.7, params: {} },
+        });
+        dispatch({ command: "select_clip", clip_id: targetClipId });
+        setInspectorMode("inspector");
+        setMediaInspectorTab("transition");
+        notify(`Placed ${label} transition at cut`, "success");
+      } catch {
+        // ignore invalid payload
+      }
+      return;
+    }
+
+    const effRaw = e.dataTransfer.getData("application/x-cadence-effect");
+    if (effRaw) {
+      try {
+        const { id, name } = JSON.parse(effRaw);
+        const startSec = Math.max(0, Math.round(xToTime(x) * 100) / 100);
+        dispatch({
+          command: "add_effect_clip",
+          track_id: "track_effect_1",
+          effect_id: id,
+          name,
+          start_sec: startSec,
+          duration_sec: 3.0,
+          intensity: 0.85,
+          params: {},
+        });
+        notify(`Added ${name} at ${startSec.toFixed(1)}s`, "success");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    const filtRaw = e.dataTransfer.getData("application/x-cadence-filter");
+    if (filtRaw) {
+      try {
+        const { id, label } = JSON.parse(filtRaw);
+        const hit = hitTest(x, y);
+        if (!hit || hit.clip.kind.type !== "media") {
+          notify("Drop filters directly onto a video or image clip.");
+          return;
+        }
+        dispatch({
+          command: "set_clip_color",
+          clip_id: hit.clip.id,
+          color: { ...hit.clip.color, lut_path: id, lut_intensity: 0.85 },
+        });
+        dispatch({ command: "select_clip", clip_id: hit.clip.id });
+        notify(`Applied ${label} to ${hit.clip.name}`, "success");
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   return (
     <div className="flex flex-col h-full bg-[var(--bg-base)] select-none">
       {/* Timeline Toolbar */}
@@ -1033,6 +1197,9 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
+              onDragOver={handleDragOverCanvas}
+              onDragLeave={() => setDropSeam(null)}
+              onDrop={handleDropCanvas}
             />
           </div>
 

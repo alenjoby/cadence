@@ -89,6 +89,17 @@ export async function fetchCubeLutText(path: string): Promise<string> {
   return resp.text();
 }
 
+export async function fetchSystemFonts(): Promise<string[]> {
+  try {
+    const resp = await fetch(`${HTTP_BASE}/api/fonts`);
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    return Array.isArray(data?.fonts) ? data.fonts : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchSnapshot(): Promise<StateEnvelope> {
   if (isTauriRuntime()) {
     return invoke<StateEnvelope>("get_snapshot");

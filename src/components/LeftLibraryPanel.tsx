@@ -21,18 +21,34 @@ import { InfoTip } from "./InfoTip";
 
 const TITLE_PRESETS = [
   {
-    name: "Headline Pop",
-    content: "CADENCE",
-    animation: "pop",
-    fontSize: 72,
+    name: "Editorial Serif",
+    content: "QUIET MORNING",
+    animation: "editorial_fade",
+    fontSize: 48,
     bgColor: null,
-    description: "Spring-scale headline ideal for opening hooks and chapter markers.",
+    description: "Refined light-weight wide-tracked serif title with soft shadow for film openings.",
+  },
+  {
+    name: "Cinema Chapter",
+    content: "CHAPTER ONE",
+    animation: "cinematic_tracking",
+    fontSize: 50,
+    bgColor: null,
+    description: "Slowly expanding letter spacing with theatrical fade-in.",
+  },
+  {
+    name: "Frosted Pill",
+    content: "Kyoto, 06:40 AM",
+    animation: "slide_up",
+    fontSize: 38,
+    bgColor: "rgba(18,20,25,0.72)",
+    description: "Clean matte lower-third badge for locations, dates, and speaker names.",
   },
   {
     name: "Karaoke Captions",
     content: "Synced live captions",
     animation: "karaoke_highlight",
-    fontSize: 56,
+    fontSize: 54,
     bgColor: "rgba(16,17,20,0.8)",
     description: "Highlights each word progressively across the clip duration.",
   },
@@ -40,33 +56,25 @@ const TITLE_PRESETS = [
     name: "Word Bounce",
     content: "Cut faster together",
     animation: "word_bounce",
-    fontSize: 60,
+    fontSize: 58,
     bgColor: null,
-    description: "Staggers every word with a timed entrance.",
+    description: "Staggers every word with a spring entrance for reels and shorts.",
   },
   {
-    name: "Cinema Tracking",
-    content: "CHAPTER ONE",
-    animation: "cinematic_tracking",
-    fontSize: 52,
+    name: "Typewriter Note",
+    content: "DAY 04 // LOCATION",
+    animation: "typewriter",
+    fontSize: 42,
     bgColor: null,
-    description: "Gradually widens letter spacing with a slow theatrical fade-in.",
+    description: "Character-by-character typewriter reveal for documentary notes.",
   },
   {
-    name: "Glitch Title",
+    name: "Glitch Signal",
     content: "SIGNAL LOST",
     animation: "glitch_text",
-    fontSize: 66,
+    fontSize: 64,
     bgColor: null,
     description: "Splits typography into animated chromatic offset layers.",
-  },
-  {
-    name: "Lower Third",
-    content: "Speaker Name",
-    animation: "slide_up",
-    fontSize: 44,
-    bgColor: "rgba(20,21,26,0.88)",
-    description: "Smooth upward reveal inside a rounded matte pill for interviews.",
   },
 ];
 
@@ -174,7 +182,7 @@ export const LeftLibraryPanel: React.FC = () => {
   };
 
   return (
-    <aside className="w-[292px] shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] flex flex-col min-h-0 select-none">
+    <aside className="w-[248px] xl:w-[276px] shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] flex flex-col min-h-0 select-none">
       {/* 5-Tab Strip with Soft Lavender Active Underline */}
       <div className="border-b border-[var(--border-subtle)] shrink-0">
         <div className="grid grid-cols-5 h-10 px-1">
@@ -397,13 +405,25 @@ export const LeftLibraryPanel: React.FC = () => {
                   <button
                     key={lut.id}
                     type="button"
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData(
+                        "application/x-cadence-filter",
+                        JSON.stringify({ id: lut.id, label: lut.label }),
+                      );
+                      e.dataTransfer.effectAllowed = "copy";
+                    }}
                     onClick={() => applyFilterToSelected(lut.id, lut.label)}
-                    className={`p-2 rounded-[9px] text-left border transition-colors ${
+                    className={`p-2 rounded-[9px] text-left border cursor-grab active:cursor-grabbing transition-colors ${
                       isSelected
                         ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]"
                         : "bg-[var(--bg-base)] border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
                     }`}
                   >
+                    <div
+                      className="h-1.5 w-full rounded-full mb-1.5 opacity-90"
+                      style={{ background: lut.swatch }}
+                    />
                     <div className="text-[11px] font-medium truncate">{lut.label}</div>
                     <div className="text-[9.5px] text-[var(--text-muted)] mt-0.5 truncate">
                       {lut.category}
@@ -431,7 +451,15 @@ export const LeftLibraryPanel: React.FC = () => {
             {filteredEffects.map((ef) => (
               <div
                 key={ef.id}
-                className="flex items-center justify-between gap-2 p-2.5 rounded-[10px] bg-[var(--bg-base)] border border-[var(--border-subtle)] hover:border-[var(--lavender-border)] transition-colors"
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.setData(
+                    "application/x-cadence-effect",
+                    JSON.stringify({ id: ef.id, name: ef.name }),
+                  );
+                  e.dataTransfer.effectAllowed = "copy";
+                }}
+                className="flex items-center justify-between gap-2 p-2.5 rounded-[10px] bg-[var(--bg-base)] border border-[var(--border-subtle)] hover:border-[var(--lavender-border)] cursor-grab active:cursor-grabbing transition-colors"
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="w-7 h-7 rounded-[8px] bg-[var(--lavender-soft)] text-[var(--lavender)] flex items-center justify-center shrink-0">
@@ -520,6 +548,9 @@ export const LeftLibraryPanel: React.FC = () => {
               />
             </div>
 
+            <p className="text-[10.5px] text-[var(--text-muted)]">
+              Drag any transition onto the cut between two clips, or click to apply.
+            </p>
             <div className="grid grid-cols-2 gap-2">
               {filteredTransitions.map((tr) => {
                 const isSelected = selectedClip?.transition_out?.transition_id === tr.id;
@@ -527,8 +558,16 @@ export const LeftLibraryPanel: React.FC = () => {
                   <button
                     key={tr.id}
                     type="button"
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData(
+                        "application/x-cadence-transition",
+                        JSON.stringify({ id: tr.id, label: tr.label }),
+                      );
+                      e.dataTransfer.effectAllowed = "copy";
+                    }}
                     onClick={() => applyTransitionToSelected(tr.id, tr.label)}
-                    className={`p-2.5 rounded-[10px] text-left border transition-colors ${
+                    className={`p-2.5 rounded-[10px] text-left border cursor-grab active:cursor-grabbing transition-colors ${
                       isSelected
                         ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]"
                         : "bg-[var(--bg-base)] border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"

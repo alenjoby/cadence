@@ -55,9 +55,14 @@ export class MediaPool {
   private exportMedia = new Map<string, HTMLVideoElement>();
   private images = new Map<string, HTMLImageElement>();
   private onFrameReady: () => void;
+  private useProxy = false;
 
   constructor(onFrameReady: () => void) {
     this.onFrameReady = onFrameReady;
+  }
+
+  public setUseProxy(enabled: boolean) {
+    this.useProxy = enabled;
   }
 
   private getOrCreateImage(asset: MediaAsset): HTMLImageElement {
@@ -73,8 +78,18 @@ export class MediaPool {
   }
 
   private getOrCreatePreviewMedia(clip: Clip, asset: MediaAsset): ManagedMedia {
+    const codec = (asset.video_codec || "").toLowerCase();
+    const isWebNative =
+      !codec ||
+      codec.includes("h264") ||
+      codec.includes("avc") ||
+      codec.includes("vp8") ||
+      codec.includes("vp9") ||
+      codec.includes("av1");
     const desiredVariant: "proxy" | "source" =
-      asset.kind === "video" && asset.proxy_ready ? "proxy" : "source";
+      asset.kind === "video" && asset.proxy_ready && (this.useProxy || !isWebNative)
+        ? "proxy"
+        : "source";
     const existing = this.previewMedia.get(clip.id);
 
     if (existing && existing.assetId === asset.id) {

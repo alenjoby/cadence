@@ -227,6 +227,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "clip_id": { "type": "string" },
                     "transform": { "type": "object" },
                     "color": { "type": "object" },
+                    "hsl": { "type": "object", "description": "8-channel HSL mixer: {red|orange|yellow|green|aqua|blue|purple|magenta: {hue?, sat?, lum?}}" },
                     "filter": { "type": "object", "description": "{id, intensity?}" },
                     "audio": { "type": "object", "description": "{volume?, fade_in_sec?, fade_out_sec?}" },
                     "speed": { "type": "number" },
@@ -371,6 +372,28 @@ fn sparse_color(c: &ColorGrade) -> Option<Value> {
         if (c.lut_intensity - 1.0).abs() > 1e-3 {
             m.insert("lut_intensity".into(), json!(round3(c.lut_intensity)));
         }
+    }
+    let mut hsl_map = Map::new();
+    let hsl_chs = [
+        ("red", &c.hsl.red),
+        ("orange", &c.hsl.orange),
+        ("yellow", &c.hsl.yellow),
+        ("green", &c.hsl.green),
+        ("aqua", &c.hsl.aqua),
+        ("blue", &c.hsl.blue),
+        ("purple", &c.hsl.purple),
+        ("magenta", &c.hsl.magenta),
+    ];
+    for (name, ch) in hsl_chs {
+        if !near_zero(ch.hue) || !near_zero(ch.sat) || !near_zero(ch.lum) {
+            hsl_map.insert(
+                name.into(),
+                json!({ "h": round3(ch.hue), "s": round3(ch.sat), "l": round3(ch.lum) }),
+            );
+        }
+    }
+    if !hsl_map.is_empty() {
+        m.insert("hsl".into(), Value::Object(hsl_map));
     }
     if m.is_empty() {
         None
@@ -1411,9 +1434,38 @@ fn build_style_commands_for_clip(
         });
     }
 
-    if item.get("color").is_some() || item.get("filter").is_some() {
+    if item.get("color").is_some() || item.get("filter").is_some() || item.get("hsl").is_some() {
         let mut col = clip.color.clone();
+        let merge_hsl_obj = |hsl: &mut acut_core::HslMixer, ho: &Map<String, Value>| {
+            let patch_ch = |ch: &mut acut_core::HslAdjust, key: &str| {
+                if let Some(o) = ho.get(key).and_then(|v| v.as_object()) {
+                    if let Some(v) = o.get("hue").or_else(|| o.get("h")).and_then(|v| v.as_f64()) {
+                        ch.hue = v.clamp(-1.0, 1.0);
+                    }
+                    if let Some(v) = o.get("sat").or_else(|| o.get("s")).and_then(|v| v.as_f64()) {
+                        ch.sat = v.clamp(-1.0, 1.0);
+                    }
+                    if let Some(v) = o.get("lum").or_else(|| o.get("l")).and_then(|v| v.as_f64()) {
+                        ch.lum = v.clamp(-1.0, 1.0);
+                    }
+                }
+            };
+            patch_ch(&mut hsl.red, "red");
+            patch_ch(&mut hsl.orange, "orange");
+            patch_ch(&mut hsl.yellow, "yellow");
+            patch_ch(&mut hsl.green, "green");
+            patch_ch(&mut hsl.aqua, "aqua");
+            patch_ch(&mut hsl.blue, "blue");
+            patch_ch(&mut hsl.purple, "purple");
+            patch_ch(&mut hsl.magenta, "magenta");
+        };
+        if let Some(ho) = item.get("hsl").and_then(|v| v.as_object()) {
+            merge_hsl_obj(&mut col.hsl, ho);
+        }
         if let Some(co) = item.get("color").and_then(|v| v.as_object()) {
+            if let Some(ho) = co.get("hsl").and_then(|v| v.as_object()) {
+                merge_hsl_obj(&mut col.hsl, ho);
+            }
             if let Some(v) = co.get("brightness").and_then(|v| v.as_f64()) { col.brightness = v; }
             if let Some(v) = co.get("contrast").and_then(|v| v.as_f64()) { col.contrast = v; }
             if let Some(v) = co.get("saturation").and_then(|v| v.as_f64()) { col.saturation = v; }

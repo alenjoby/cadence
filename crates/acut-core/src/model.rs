@@ -123,6 +123,36 @@ impl Default for Transform {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
+pub struct HslAdjust {
+    #[serde(default)]
+    pub hue: f64,
+    #[serde(default)]
+    pub sat: f64,
+    #[serde(default)]
+    pub lum: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
+pub struct HslMixer {
+    #[serde(default)]
+    pub red: HslAdjust,
+    #[serde(default)]
+    pub orange: HslAdjust,
+    #[serde(default)]
+    pub yellow: HslAdjust,
+    #[serde(default)]
+    pub green: HslAdjust,
+    #[serde(default)]
+    pub aqua: HslAdjust,
+    #[serde(default)]
+    pub blue: HslAdjust,
+    #[serde(default)]
+    pub purple: HslAdjust,
+    #[serde(default)]
+    pub magenta: HslAdjust,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct ColorGrade {
     #[serde(default)]
@@ -161,6 +191,8 @@ pub struct ColorGrade {
     pub lut_path: Option<String>,
     #[serde(default = "default_one")]
     pub lut_intensity: f64,
+    #[serde(default)]
+    pub hsl: HslMixer,
 }
 
 impl Default for ColorGrade {
@@ -184,6 +216,7 @@ impl Default for ColorGrade {
             fade: 0.0,
             lut_path: None,
             lut_intensity: 1.0,
+            hsl: HslMixer::default(),
         }
     }
 }

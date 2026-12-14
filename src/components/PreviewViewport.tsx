@@ -39,6 +39,8 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
   const togglePlaying = useStudioStore((s) => s.togglePlaying);
   const webglError = useStudioStore((s) => s.webglError);
   const activeAdjustmentMaskId = useStudioStore((s) => s.activeAdjustmentMaskId);
+  const previewQuality = useStudioStore((s) => s.previewQuality);
+  const setPreviewQuality = useStudioStore((s) => s.setPreviewQuality);
   const patchClipOptimistic = useStudioStore((s) => s.patchClipOptimistic);
   const dispatch = useStudioStore((s) => s.dispatch);
   const splitSelectedAtPlayhead = useStudioStore((s) => s.splitSelectedAtPlayhead);
@@ -504,8 +506,25 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
           </div>
         </div>
 
-        {/* Right: Rounded Aspect Ratio Pills */}
+        {/* Right: Preview Quality + Rounded Aspect Ratio Pills */}
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setPreviewQuality(previewQuality === "full" ? "proxy" : "full")}
+            title={
+              previewQuality === "full"
+                ? "Full Native Source Quality (16-bit GPU). Click to switch to fast Proxy mode."
+                : "Fast 720p Scrub Proxy mode. Click to switch to Full Native Quality."
+            }
+            className={`px-2 py-1 rounded-[7px] text-[10.5px] font-mono font-medium border transition-colors ${
+              previewQuality === "full"
+                ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]"
+                : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            {previewQuality === "full" ? "Full HD" : "Proxy"}
+          </button>
+
           <div className="flex items-center bg-[var(--bg-base)] p-0.5 rounded-[8px] border border-[var(--border-subtle)]">
             {[
               { label: "16:9", w: 1920, h: 1080 },

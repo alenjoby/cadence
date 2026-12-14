@@ -43,6 +43,23 @@ export interface Transform {
   blend_mode: string;
 }
 
+export interface HslAdjust {
+  hue: number;
+  sat: number;
+  lum: number;
+}
+
+export interface HslMixer {
+  red: HslAdjust;
+  orange: HslAdjust;
+  yellow: HslAdjust;
+  green: HslAdjust;
+  aqua: HslAdjust;
+  blue: HslAdjust;
+  purple: HslAdjust;
+  magenta: HslAdjust;
+}
+
 export interface ColorGrade {
   brightness: number;
   contrast: number;
@@ -62,6 +79,7 @@ export interface ColorGrade {
   fade: number;
   lut_path?: string | null;
   lut_intensity: number;
+  hsl?: HslMixer;
 }
 
 export type MaskGeometry =

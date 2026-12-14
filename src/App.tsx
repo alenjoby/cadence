@@ -18,6 +18,7 @@ export default function App() {
   const isPlaying = useStudioStore((s) => s.isPlaying);
   const activeAdjustmentMaskId = useStudioStore((s) => s.activeAdjustmentMaskId);
   const showMaskOverlay = useStudioStore((s) => s.showMaskOverlay);
+  const previewQuality = useStudioStore((s) => s.previewQuality);
   const showExportModal = useStudioStore((s) => s.showExportModal);
   const showAiModal = useStudioStore((s) => s.showAiModal);
   const showShortcutsModal = useStudioStore((s) => s.showShortcutsModal);
@@ -53,8 +54,11 @@ export default function App() {
     if (!st || !comp || !pool) return;
     const t = overrideSec ?? playheadClock.getTime();
     const aspect = st.settings.width / Math.max(1, st.settings.height);
-    const previewW = aspect >= 1 ? Math.min(1280, st.settings.width) : Math.min(720, st.settings.width);
+    const maxW = store.previewQuality === "proxy" ? 960 : 1920;
+    const maxV = store.previewQuality === "proxy" ? 540 : 1080;
+    const previewW = aspect >= 1 ? Math.min(maxW, st.settings.width) : Math.min(maxV, st.settings.width);
     const previewH = Math.round(previewW / aspect);
+    pool.setUseProxy(store.previewQuality === "proxy");
     comp.resize(previewW, previewH);
     comp.renderFrame(st, t, pool, {
       forExport: false,
@@ -208,7 +212,7 @@ export default function App() {
       mediaPoolRef.current.syncForPreview(latestSt, t, false);
       renderPreviewNow(t);
     });
-  }, [envelope, activeAdjustmentMaskId, showMaskOverlay, isPlaying, renderPreviewNow]);
+  }, [envelope, activeAdjustmentMaskId, showMaskOverlay, previewQuality, isPlaying, renderPreviewNow]);
 
   const totalDuration = useMemo(() => {
     if (!envelope) return 0;
@@ -396,7 +400,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-[100dvh] w-screen bg-[var(--bg-void)] text-[var(--text-primary)] flex flex-col overflow-hidden">
+    <div className="h-[100dvh] w-full max-w-full bg-[var(--bg-void)] text-[var(--text-primary)] flex flex-col overflow-hidden">
       <TopBar />
 
       {/* Main 3-Pane Studio Workspace */}

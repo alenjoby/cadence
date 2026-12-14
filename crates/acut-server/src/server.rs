@@ -201,6 +201,7 @@ pub fn build_router(runtime: AppRuntime) -> Router {
         .route("/api/dispatch", post(dispatch_handler))
         .route("/api/import", post(import_handler))
         .route("/api/lut", get(lut_handler))
+        .route("/api/fonts", get(list_fonts_handler))
         .route("/api/inspect_frame", post(inspect_frame_handler))
         .route("/api/analyze/silences", post(analyze_silences_handler))
         .route("/api/analyze/scenes", post(analyze_scenes_handler))
@@ -252,6 +253,96 @@ async fn health_handler(State(rt): State<AppRuntime>) -> Json<Value> {
 
 async fn state_handler(State(rt): State<AppRuntime>) -> Json<Value> {
     Json(serde_json::to_value(rt.snapshot()).unwrap_or_else(|_| json!({})))
+}
+
+fn enumerate_system_fonts() -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut set = BTreeSet::new();
+    for base in [
+        "IBM Plex Sans",
+        "IBM Plex Mono",
+        "Inter",
+        "Georgia",
+        "Segoe UI",
+        "Arial",
+        "Impact",
+    ] {
+        set.insert(base.to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let keys = [
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+            r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+        ];
+        for key in keys {
+            if let Ok(out) = std::process::Command::new("reg").args(["query", key]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for line in txt.lines() {
+                        let trimmed = line.trim();
+                        let Some(idx) = trimmed.find("REG_SZ") else {
+                            continue;
+                        };
+                        let raw_name = trimmed[..idx].trim();
+                        if raw_name.is_empty() {
+                            continue;
+                        }
+                        let mut clean = raw_name
+                            .replace(" (TrueType)", "")
+                            .replace(" (OpenType)", "")
+                            .replace(" (All res)", "")
+                            .trim()
+                            .to_string();
+                        for suffix in [
+                            " Bold Italic",
+                            " SemiBold Italic",
+                            " ExtraBold Italic",
+                            " ExtraLight Italic",
+                            " Light Italic",
+                            " Medium Italic",
+                            " Black Italic",
+                            " Regular",
+                            " Bold",
+                            " Italic",
+                            " SemiBold",
+                            " Semibold",
+                            " Demibold",
+                            " Medium",
+                            " Light",
+                            " ExtraLight",
+                            " ExtraBold",
+                            " UltraLight",
+                            " Black",
+                            " Thin",
+                            " Heavy",
+                            " Condensed",
+                            " Narrow",
+                        ] {
+                            if let Some(stripped) = clean.strip_suffix(suffix) {
+                                clean = stripped.trim().to_string();
+                            }
+                        }
+                        for part in clean.split('&') {
+                            let p = part.trim();
+                            if p.len() >= 2 && !p.starts_with('@') {
+                                set.insert(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    set.into_iter().collect()
+}
+
+async fn list_fonts_handler() -> Json<Value> {
+    static FONT_CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let fonts = FONT_CACHE.get_or_init(enumerate_system_fonts);
+    Json(json!({ "fonts": fonts }))
 }
 
 async fn schema_handler() -> Json<Value> {

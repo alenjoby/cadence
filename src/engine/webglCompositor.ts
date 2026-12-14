@@ -242,6 +242,10 @@ uniform int uHasLut;
 uniform float uLutSize;
 uniform float uLutIntensity;
 
+// 8-Channel Lightroom HSL Color Mixer
+uniform int uHasHsl;
+uniform vec3 uHsl[8]; // (hue, sat, lum) for Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta
+
 // Chroma Key
 uniform int uChromaEnabled;
 uniform vec3 uChromaColor;
@@ -310,6 +314,64 @@ float computeMask(vec2 uv) {
   float feather = max(0.002, uMaskFeather * 0.35);
   float alpha = 1.0 - smoothstep(-feather, feather, dist);
   return uMaskInvert == 1 ? (1.0 - alpha) : alpha;
+}
+
+vec3 rgbToHsl(vec3 c) {
+  float maxC = max(c.r, max(c.g, c.b));
+  float minC = min(c.r, min(c.g, c.b));
+  float l = 0.5 * (maxC + minC);
+  float d = maxC - minC;
+  if (d < 1e-5) return vec3(0.0, 0.0, l);
+  float s = l > 0.5 ? d / max(1e-5, 2.0 - maxC - minC) : d / max(1e-5, maxC + minC);
+  float h = 0.0;
+  if (maxC == c.r) h = (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0);
+  else if (maxC == c.g) h = (c.b - c.r) / d + 2.0;
+  else h = (c.r - c.g) / d + 4.0;
+  return vec3(h / 6.0, s, l);
+}
+
+float hue2rgb(float p, float q, float t) {
+  if (t < 0.0) t += 1.0;
+  if (t > 1.0) t -= 1.0;
+  if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+  if (t < 0.5) return q;
+  if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+  return p;
+}
+
+vec3 hslToRgb(vec3 hsl) {
+  if (hsl.y < 1e-5) return vec3(hsl.z);
+  float q = hsl.z < 0.5 ? hsl.z * (1.0 + hsl.y) : hsl.z + hsl.y - hsl.z * hsl.y;
+  float p = 2.0 * hsl.z - q;
+  return vec3(
+    hue2rgb(p, q, hsl.x + 1.0 / 3.0),
+    hue2rgb(p, q, hsl.x),
+    hue2rgb(p, q, hsl.x - 1.0 / 3.0)
+  );
+}
+
+vec3 applyHslMixer(vec3 rgb) {
+  vec3 hsl = rgbToHsl(rgb);
+  if (hsl.y < 0.02) return rgb;
+  float deg = hsl.x * 360.0;
+  const float centers[8] = float[8](0.0, 30.0, 60.0, 120.0, 180.0, 225.0, 275.0, 320.0);
+  const float widths[8]  = float[8](32.0, 28.0, 38.0, 58.0, 48.0, 46.0, 46.0, 42.0);
+  float dH = 0.0;
+  float dS = 0.0;
+  float dL = 0.0;
+  for (int i = 0; i < 8; i++) {
+    float dist = abs(deg - centers[i]);
+    dist = min(dist, 360.0 - dist);
+    float w = smoothstep(widths[i], 0.0, dist);
+    dH += uHsl[i].x * w;
+    dS += uHsl[i].y * w;
+    dL += uHsl[i].z * w;
+  }
+  float satGuard = smoothstep(0.02, 0.14, hsl.y);
+  hsl.x = fract(hsl.x + dH * 0.085 * satGuard);
+  hsl.y = clamp(hsl.y * (1.0 + dS * 0.85), 0.0, 1.0);
+  hsl.z = clamp(hsl.z + dL * 0.24 * satGuard * (1.0 - abs(2.0 * hsl.z - 1.0) * 0.45), 0.0, 1.0);
+  return hslToRgb(hsl);
 }
 
 vec3 applyBlend(vec3 bg, vec3 fg, int mode) {
@@ -424,6 +486,11 @@ void main() {
     col = col * (1.0 - 0.14 * f) + vec3(0.11 * f);
   }
   col = clamp(col, 0.0, 1.0);
+
+  // 8-Channel Lightroom HSL Color Mixer
+  if (uHasHsl == 1) {
+    col = clamp(applyHslMixer(col), 0.0, 1.0);
+  }
 
   // Real WebGL2 Hardware 3D .cube LUT lookup
   if (uHasLut == 1 && uLutIntensity > 0.001) {
@@ -1024,6 +1091,7 @@ export class WebGLCompositor {
   private sourceTexSize = { w: 0, h: 0 };
   private textTexSize = { w: 0, h: 0 };
   private lastTextCacheKey = "";
+  private useFloatFbo = false;
 
   private pingA: PingPongBuffer;
   private pingB: PingPongBuffer;
@@ -1055,6 +1123,8 @@ export class WebGLCompositor {
       throw new Error("WebGL2 is required for Cadence GPU compositing");
     }
     this.gl = gl;
+    // Enable 16-bit half-float FBOs for banding-free multi-pass color grading & masking
+    this.useFloatFbo = Boolean(gl.getExtension("EXT_color_buffer_float"));
 
     this.layerProg = this.createProgram(VERTEX_SHADER, LAYER_FRAG_SHADER);
     this.effectProg = this.createProgram(VERTEX_SHADER, EFFECT_FRAG_SHADER);
@@ -1285,11 +1355,21 @@ export class WebGLCompositor {
     const gl = this.gl;
     const tex = this.createTexture2D();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    if (this.useFloatFbo) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
 
     const fbo = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (this.useFloatFbo && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      this.useFloatFbo = false;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     return { fbo, tex };
   }
@@ -1674,6 +1754,27 @@ export class WebGLCompositor {
     gl.uniform1i(this.u(p, "uHasLut"), lut ? 1 : 0);
     gl.uniform1f(this.u(p, "uLutSize"), lut ? lut.size : 2);
     gl.uniform1f(this.u(p, "uLutIntensity"), c?.lut_intensity ?? 1);
+
+    const h = c?.hsl;
+    const hslVec = new Float32Array(24);
+    let hasHsl = 0;
+    if (h) {
+      const chs = [h.red, h.orange, h.yellow, h.green, h.aqua, h.blue, h.purple, h.magenta];
+      for (let i = 0; i < 8; i++) {
+        const ch = chs[i];
+        const hv = ch?.hue ?? 0;
+        const sv = ch?.sat ?? 0;
+        const lv = ch?.lum ?? 0;
+        hslVec[i * 3] = hv;
+        hslVec[i * 3 + 1] = sv;
+        hslVec[i * 3 + 2] = lv;
+        if (Math.abs(hv) > 1e-4 || Math.abs(sv) > 1e-4 || Math.abs(lv) > 1e-4) hasHsl = 1;
+      }
+    }
+    gl.uniform1i(this.u(p, "uHasHsl"), hasHsl);
+    if (hasHsl) {
+      gl.uniform3fv(this.u(p, "uHsl[0]"), hslVec);
+    }
 
     const ck = clip.chroma_key;
     const [kr, kg, kb] = hexToRgb01(ck?.key_color ?? "#00FF00");
