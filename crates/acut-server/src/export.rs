@@ -410,6 +410,7 @@ mod tests {
             color: Default::default(),
             chroma_key: Default::default(),
             mask: Default::default(),
+            adjustment_masks: Vec::new(),
             transition_out: None,
             keyframes: vec![],
         });

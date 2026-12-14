@@ -565,6 +565,7 @@ fn apply_mutation(
                 color: ColorGrade::default(),
                 chroma_key: ChromaKey::default(),
                 mask: MaskConfig::default(),
+                adjustment_masks: Vec::new(),
                 transition_out: None,
                 keyframes: Vec::new(),
             });
@@ -608,6 +609,7 @@ fn apply_mutation(
                 color: ColorGrade::default(),
                 chroma_key: ChromaKey::default(),
                 mask: MaskConfig::default(),
+                adjustment_masks: Vec::new(),
                 transition_out: None,
                 keyframes: Vec::new(),
             });
@@ -640,6 +642,7 @@ fn apply_mutation(
                 color: ColorGrade::default(),
                 chroma_key: ChromaKey::default(),
                 mask: MaskConfig::default(),
+                adjustment_masks: Vec::new(),
                 transition_out: None,
                 keyframes: Vec::new(),
             });
@@ -896,7 +899,24 @@ fn apply_mutation(
             clip.transform = transform;
             Ok((format!("Updated transform for '{}'", clip.name), None))
         }
-        Command::SetClipColor { clip_id, color } => {
+        Command::SetClipColor { clip_id, mut color } => {
+            color.brightness = color.brightness.clamp(-1.0, 1.0);
+            color.contrast = color.contrast.clamp(-1.0, 1.0);
+            color.saturation = color.saturation.clamp(-1.0, 1.0);
+            color.exposure = color.exposure.clamp(-2.0, 2.0);
+            color.highlights = color.highlights.clamp(-1.0, 1.0);
+            color.shadows = color.shadows.clamp(-1.0, 1.0);
+            color.whites = color.whites.clamp(-1.0, 1.0);
+            color.blacks = color.blacks.clamp(-1.0, 1.0);
+            color.temperature = color.temperature.clamp(-1.0, 1.0);
+            color.tint = color.tint.clamp(-1.0, 1.0);
+            color.vibrance = color.vibrance.clamp(-1.0, 1.0);
+            color.clarity = color.clarity.clamp(-1.0, 1.0);
+            color.dehaze = color.dehaze.clamp(-1.0, 1.0);
+            color.vignette = color.vignette.clamp(0.0, 1.0);
+            color.sharpen = color.sharpen.clamp(0.0, 1.0);
+            color.fade = color.fade.clamp(0.0, 1.0);
+            color.lut_intensity = color.lut_intensity.clamp(0.0, 1.0);
             let clip = state
                 .clips
                 .iter_mut()
@@ -925,6 +945,114 @@ fn apply_mutation(
                 .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
             clip.mask = mask;
             Ok((format!("Updated mask for '{}'", clip.name), None))
+        }
+        Command::AddAdjustmentMask {
+            clip_id,
+            name,
+            geometry,
+            invert,
+            amount,
+            adjustments,
+        } => {
+            let clip_track = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .track_id
+                .clone();
+            ensure_track_unlocked(state, &clip_track)?;
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            let mask_id = format!("lrmask_{}", Uuid::new_v4().simple());
+            let clean_name = if name.trim().is_empty() {
+                format!("Mask {}", clip.adjustment_masks.len() + 1)
+            } else {
+                name.trim().to_string()
+            };
+            clip.adjustment_masks.push(AdjustmentMask {
+                id: mask_id.clone(),
+                name: clean_name.clone(),
+                enabled: true,
+                invert: invert.unwrap_or(false),
+                amount: amount.unwrap_or(1.0).clamp(0.0, 2.0),
+                geometry: clamp_mask_geometry(geometry),
+                adjustments: clamp_local_adjustments(adjustments.unwrap_or_default()),
+            });
+            Ok((
+                format!("Added adjustment mask '{}' to '{}'", clean_name, clip.name),
+                Some(mask_id),
+            ))
+        }
+        Command::UpdateAdjustmentMask {
+            clip_id,
+            mask_id,
+            name,
+            enabled,
+            invert,
+            amount,
+            geometry,
+            adjustments,
+        } => {
+            let clip_track = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .track_id
+                .clone();
+            ensure_track_unlocked(state, &clip_track)?;
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            let clip_name = clip.name.clone();
+            let m = clip
+                .adjustment_masks
+                .iter_mut()
+                .find(|m| m.id == mask_id)
+                .ok_or_else(|| CoreError::InvalidOperation(format!("mask not found: {}", mask_id)))?;
+            if let Some(n) = name {
+                let trimmed = n.trim();
+                if !trimmed.is_empty() {
+                    m.name = trimmed.to_string();
+                }
+            }
+            if let Some(en) = enabled {
+                m.enabled = en;
+            }
+            if let Some(inv) = invert {
+                m.invert = inv;
+            }
+            if let Some(amt) = amount {
+                m.amount = amt.clamp(0.0, 2.0);
+            }
+            if let Some(geo) = geometry {
+                m.geometry = clamp_mask_geometry(geo);
+            }
+            if let Some(adj) = adjustments {
+                m.adjustments = clamp_local_adjustments(adj);
+            }
+            Ok((format!("Updated mask '{}' on '{}'", m.name, clip_name), None))
+        }
+        Command::RemoveAdjustmentMask { clip_id, mask_id } => {
+            let clip_track = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .track_id
+                .clone();
+            ensure_track_unlocked(state, &clip_track)?;
+            let clip = state
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+            let prev_len = clip.adjustment_masks.len();
+            clip.adjustment_masks.retain(|m| m.id != mask_id);
+            if clip.adjustment_masks.len() == prev_len {
+                return Err(CoreError::InvalidOperation(format!("mask not found: {}", mask_id)));
+            }
+            Ok((format!("Removed adjustment mask on '{}'", clip.name), None))
         }
         Command::SetClipTransition {
             clip_id,
@@ -1081,6 +1209,78 @@ fn apply_mutation(
             Err(CoreError::InvalidOperation("meta-command cannot be nested".into()))
         }
     }
+}
+
+fn clamp_mask_geometry(geo: MaskGeometry) -> MaskGeometry {
+    match geo {
+        MaskGeometry::RadialGradient {
+            center_x,
+            center_y,
+            radius_x,
+            radius_y,
+            rotation_deg,
+            feather,
+        } => MaskGeometry::RadialGradient {
+            center_x: center_x.clamp(-1.5, 1.5),
+            center_y: center_y.clamp(-1.5, 1.5),
+            radius_x: radius_x.clamp(0.03, 2.0),
+            radius_y: radius_y.clamp(0.03, 2.0),
+            rotation_deg: rotation_deg.clamp(-180.0, 180.0),
+            feather: feather.clamp(0.0, 1.0),
+        },
+        MaskGeometry::LinearGradient {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            feather,
+        } => MaskGeometry::LinearGradient {
+            start_x: start_x.clamp(-1.5, 1.5),
+            start_y: start_y.clamp(-1.5, 1.5),
+            end_x: end_x.clamp(-1.5, 1.5),
+            end_y: end_y.clamp(-1.5, 1.5),
+            feather: feather.clamp(0.0, 1.0),
+        },
+        MaskGeometry::LuminanceRange {
+            min_luma,
+            max_luma,
+            smoothness,
+        } => {
+            let lo = min_luma.clamp(0.0, 1.0);
+            let hi = max_luma.clamp(lo, 1.0);
+            MaskGeometry::LuminanceRange {
+                min_luma: lo,
+                max_luma: hi,
+                smoothness: smoothness.clamp(0.01, 1.0),
+            }
+        }
+        MaskGeometry::ColorRange {
+            target_hex,
+            tolerance,
+            smoothness,
+        } => MaskGeometry::ColorRange {
+            target_hex,
+            tolerance: tolerance.clamp(0.02, 0.9),
+            smoothness: smoothness.clamp(0.01, 0.6),
+        },
+    }
+}
+
+fn clamp_local_adjustments(mut adj: LocalAdjustment) -> LocalAdjustment {
+    adj.exposure = adj.exposure.clamp(-2.0, 2.0);
+    adj.contrast = adj.contrast.clamp(-1.0, 1.0);
+    adj.highlights = adj.highlights.clamp(-1.0, 1.0);
+    adj.shadows = adj.shadows.clamp(-1.0, 1.0);
+    adj.whites = adj.whites.clamp(-1.0, 1.0);
+    adj.blacks = adj.blacks.clamp(-1.0, 1.0);
+    adj.temperature = adj.temperature.clamp(-1.0, 1.0);
+    adj.tint = adj.tint.clamp(-1.0, 1.0);
+    adj.saturation = adj.saturation.clamp(-1.0, 1.0);
+    adj.vibrance = adj.vibrance.clamp(-1.0, 1.0);
+    adj.clarity = adj.clarity.clamp(-1.0, 1.0);
+    adj.dehaze = adj.dehaze.clamp(-1.0, 1.0);
+    adj.sharpen = adj.sharpen.clamp(0.0, 1.0);
+    adj
 }
 
 #[cfg(test)]
@@ -1329,5 +1529,108 @@ mod tests {
         assert_eq!(engine.state().clips.len(), 1);
         assert!(rolled.can_redo);
         assert!(!rolled.can_undo_ai);
+    }
+
+    #[test]
+    fn adjustment_mask_crud_and_undo_redo() {
+        let mut engine = EditorEngine::new("LR Masking Test");
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::RegisterAsset {
+                    asset: sample_video_asset(),
+                },
+            )
+            .unwrap();
+        let added = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddMediaClip {
+                    track_id: "track_video_1".into(),
+                    asset_id: "asset_1".into(),
+                    start_sec: 0.0,
+                    duration_sec: Some(6.0),
+                    source_start_sec: Some(0.0),
+                    name: None,
+                },
+            )
+            .unwrap();
+        let clip_id = added.created_id.unwrap();
+
+        let radial = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddAdjustmentMask {
+                    clip_id: clip_id.clone(),
+                    name: "Subject Pop".into(),
+                    geometry: MaskGeometry::RadialGradient {
+                        center_x: 0.0,
+                        center_y: -0.1,
+                        radius_x: 0.4,
+                        radius_y: 0.5,
+                        rotation_deg: 0.0,
+                        feather: 0.65,
+                    },
+                    invert: Some(false),
+                    amount: Some(1.0),
+                    adjustments: Some(LocalAdjustment {
+                        exposure: 0.4,
+                        clarity: 0.3,
+                        ..Default::default()
+                    }),
+                },
+            )
+            .unwrap();
+        let mask_id = radial.created_id.unwrap();
+        assert_eq!(
+            engine.state().clip_by_id(&clip_id).unwrap().adjustment_masks.len(),
+            1
+        );
+
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::UpdateAdjustmentMask {
+                    clip_id: clip_id.clone(),
+                    mask_id: mask_id.clone(),
+                    name: Some("Sky Darken".into()),
+                    enabled: Some(true),
+                    invert: Some(true),
+                    amount: Some(0.9),
+                    geometry: None,
+                    adjustments: Some(LocalAdjustment {
+                        exposure: -0.5,
+                        dehaze: 0.4,
+                        ..Default::default()
+                    }),
+                },
+            )
+            .unwrap();
+        let m = &engine.state().clip_by_id(&clip_id).unwrap().adjustment_masks[0];
+        assert!(m.invert);
+        assert_eq!(m.name, "Sky Darken");
+        assert!((m.adjustments.dehaze - 0.4).abs() < 0.001);
+
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::RemoveAdjustmentMask {
+                    clip_id: clip_id.clone(),
+                    mask_id,
+                },
+            )
+            .unwrap();
+        assert!(engine
+            .state()
+            .clip_by_id(&clip_id)
+            .unwrap()
+            .adjustment_masks
+            .is_empty());
+
+        engine.dispatch(Actor::Human, Command::Undo).unwrap();
+        assert_eq!(
+            engine.state().clip_by_id(&clip_id).unwrap().adjustment_masks.len(),
+            1
+        );
     }
 }

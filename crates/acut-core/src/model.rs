@@ -134,13 +134,29 @@ pub struct ColorGrade {
     #[serde(default)]
     pub exposure: f64,
     #[serde(default)]
+    pub highlights: f64,
+    #[serde(default)]
+    pub shadows: f64,
+    #[serde(default)]
+    pub whites: f64,
+    #[serde(default)]
+    pub blacks: f64,
+    #[serde(default)]
     pub temperature: f64,
     #[serde(default)]
     pub tint: f64,
     #[serde(default)]
+    pub vibrance: f64,
+    #[serde(default)]
+    pub clarity: f64,
+    #[serde(default)]
+    pub dehaze: f64,
+    #[serde(default)]
     pub vignette: f64,
     #[serde(default)]
     pub sharpen: f64,
+    #[serde(default)]
+    pub fade: f64,
     #[serde(default)]
     pub lut_path: Option<String>,
     #[serde(default = "default_one")]
@@ -154,14 +170,139 @@ impl Default for ColorGrade {
             contrast: 0.0,
             saturation: 0.0,
             exposure: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
             temperature: 0.0,
             tint: 0.0,
+            vibrance: 0.0,
+            clarity: 0.0,
+            dehaze: 0.0,
             vignette: 0.0,
             sharpen: 0.0,
+            fade: 0.0,
             lut_path: None,
             lut_intensity: 1.0,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MaskGeometry {
+    RadialGradient {
+        #[serde(default)]
+        center_x: f64,
+        #[serde(default)]
+        center_y: f64,
+        #[serde(default = "default_radial_radius")]
+        radius_x: f64,
+        #[serde(default = "default_radial_radius")]
+        radius_y: f64,
+        #[serde(default)]
+        rotation_deg: f64,
+        #[serde(default = "default_mask_feather")]
+        feather: f64,
+    },
+    LinearGradient {
+        #[serde(default)]
+        start_x: f64,
+        #[serde(default = "default_linear_start_y")]
+        start_y: f64,
+        #[serde(default)]
+        end_x: f64,
+        #[serde(default = "default_linear_end_y")]
+        end_y: f64,
+        #[serde(default = "default_mask_feather")]
+        feather: f64,
+    },
+    LuminanceRange {
+        #[serde(default = "default_luma_min")]
+        min_luma: f64,
+        #[serde(default = "default_one")]
+        max_luma: f64,
+        #[serde(default = "default_range_smooth")]
+        smoothness: f64,
+    },
+    ColorRange {
+        #[serde(default = "default_target_hex")]
+        target_hex: String,
+        #[serde(default = "default_color_tolerance")]
+        tolerance: f64,
+        #[serde(default = "default_range_smooth")]
+        smoothness: f64,
+    },
+}
+
+fn default_radial_radius() -> f64 {
+    0.45
+}
+fn default_mask_feather() -> f64 {
+    0.55
+}
+fn default_linear_start_y() -> f64 {
+    -0.8
+}
+fn default_linear_end_y() -> f64 {
+    0.2
+}
+fn default_luma_min() -> f64 {
+    0.45
+}
+fn default_range_smooth() -> f64 {
+    0.22
+}
+fn default_target_hex() -> String {
+    "#3B82F6".to_string()
+}
+fn default_color_tolerance() -> f64 {
+    0.28
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
+pub struct LocalAdjustment {
+    #[serde(default)]
+    pub exposure: f64,
+    #[serde(default)]
+    pub contrast: f64,
+    #[serde(default)]
+    pub highlights: f64,
+    #[serde(default)]
+    pub shadows: f64,
+    #[serde(default)]
+    pub whites: f64,
+    #[serde(default)]
+    pub blacks: f64,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default)]
+    pub tint: f64,
+    #[serde(default)]
+    pub saturation: f64,
+    #[serde(default)]
+    pub vibrance: f64,
+    #[serde(default)]
+    pub clarity: f64,
+    #[serde(default)]
+    pub dehaze: f64,
+    #[serde(default)]
+    pub sharpen: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct AdjustmentMask {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default = "default_one")]
+    pub amount: f64,
+    pub geometry: MaskGeometry,
+    #[serde(default)]
+    pub adjustments: LocalAdjustment,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -345,6 +486,8 @@ pub struct Clip {
     pub chroma_key: ChromaKey,
     #[serde(default)]
     pub mask: MaskConfig,
+    #[serde(default)]
+    pub adjustment_masks: Vec<AdjustmentMask>,
     #[serde(default)]
     pub transition_out: Option<TransitionSpec>,
     #[serde(default)]

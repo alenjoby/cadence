@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 pub mod ai_chat;
 pub mod export;
 pub mod mcp;

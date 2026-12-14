@@ -63,16 +63,32 @@ export function getActiveTransitionIncomingIds(state: ProjectState, timeSec: num
 }
 
 export const TRANSITION_PRESETS: TransitionPreset[] = [
+  // Basic
   { id: "crossfade", label: "Cross Dissolve", category: "Basic" },
+  { id: "luma_fade", label: "Luma Key Dissolve", category: "Basic" },
   { id: "directional_wipe", label: "Directional Wipe", category: "Basic" },
   { id: "circle_open", label: "Iris Reveal", category: "Basic" },
+  { id: "shutter_blinds", label: "Shutter Blinds", category: "Basic" },
+  { id: "split_push", label: "Split Push", category: "Basic" },
+  // Motion
+  { id: "whip_pan_left", label: "Whip Pan Left", category: "Motion" },
+  { id: "whip_pan_right", label: "Whip Pan Right", category: "Motion" },
+  { id: "whip_pan_up", label: "Whip Pan Up", category: "Motion" },
+  { id: "whip_pan_down", label: "Whip Pan Down", category: "Motion" },
   { id: "cross_zoom", label: "Cross Zoom", category: "Motion" },
   { id: "dreamy_zoom", label: "Dreamy Zoom", category: "Motion" },
+  { id: "spin_blur", label: "Spin Whip Blur", category: "Motion" },
   { id: "radial", label: "Radial Sweep", category: "Motion" },
-  { id: "swirl", label: "Vortex Swirl", category: "Stylized" },
-  { id: "glitch_displace", label: "Glitch Displace", category: "Stylized" },
+  // Stylized
+  { id: "flash_white", label: "Camera Flash", category: "Stylized" },
+  { id: "light_leak_sweep", label: "Light Leak Sweep", category: "Stylized" },
   { id: "burn", label: "Film Burn", category: "Stylized" },
+  { id: "glitch_displace", label: "Glitch Displace", category: "Stylized" },
+  { id: "glitch_slice", label: "RGB Glitch Slice", category: "Stylized" },
+  { id: "swirl", label: "Vortex Swirl", category: "Stylized" },
+  { id: "morph_ripple", label: "Liquid Ripple", category: "Stylized" },
   { id: "pixelize", label: "Digital Mosaic", category: "Stylized" },
+  // 3D
   { id: "cube_spin", label: "3D Cube Spin", category: "3D" },
   { id: "page_curl", label: "3D Doorway", category: "3D" },
 ];
@@ -81,6 +97,7 @@ export function transitionIdToInt(id: string): number {
   switch ((id || "").toLowerCase()) {
     case "crossfade":
     case "dissolve":
+    case "fade":
       return 1;
     case "directional_wipe":
     case "wipe":
@@ -106,6 +123,30 @@ export function transitionIdToInt(id: string): number {
       return 11;
     case "page_curl":
       return 12;
+    case "whip_pan_left":
+      return 13;
+    case "whip_pan_right":
+      return 14;
+    case "whip_pan_up":
+      return 15;
+    case "whip_pan_down":
+      return 16;
+    case "flash_white":
+      return 17;
+    case "light_leak_sweep":
+      return 18;
+    case "luma_fade":
+      return 19;
+    case "spin_blur":
+      return 20;
+    case "shutter_blinds":
+      return 21;
+    case "morph_ripple":
+      return 22;
+    case "glitch_slice":
+      return 23;
+    case "split_push":
+      return 24;
     default:
       return 1;
   }
@@ -134,6 +175,21 @@ vec4 sampleClamp(sampler2D tex, vec2 uv) {
     return vec4(0.0, 0.0, 0.0, 1.0);
   }
   return texture(tex, uv);
+}
+
+vec4 whipPan(vec2 dir, float p) {
+  float ease = p < 0.5 ? 2.0 * p * p : 1.0 - pow(-2.0 * p + 2.0, 2.0) / 2.0;
+  float blurAmt = sin(p * PI) * 0.095;
+  vec4 acc = vec4(0.0);
+  for (int i = -4; i <= 4; i++) {
+    vec2 off = dir * (float(i) / 4.0) * blurAmt;
+    vec2 uvA = vUv + dir * ease + off;
+    vec2 uvB = vUv - dir * (1.0 - ease) + off;
+    bool inA = uvA.x >= 0.0 && uvA.x <= 1.0 && uvA.y >= 0.0 && uvA.y <= 1.0;
+    vec4 s = inA ? texture(uFrom, clamp(uvA, 0.0, 1.0)) : texture(uTo, clamp(uvB, 0.0, 1.0));
+    acc += s;
+  }
+  return acc / 9.0;
 }
 
 void main() {
@@ -236,7 +292,7 @@ void main() {
     return;
   }
 
-  // 9: Film Burn / Light Flash
+  // 9: Film Burn / Warm Flash
   if (uTransitionType == 9) {
     vec4 a = texture(uFrom, vUv);
     vec4 b = texture(uTo, vUv);
@@ -286,6 +342,108 @@ void main() {
       float zoom = 0.88 + 0.12 * p;
       vec2 uv = (vUv - 0.5) / zoom + 0.5;
       outColor = sampleClamp(uTo, uv);
+    }
+    return;
+  }
+
+  // 13-16: Motion-Blurred Whip Pans
+  if (uTransitionType == 13) { outColor = whipPan(vec2( 1.0,  0.0), p); return; }
+  if (uTransitionType == 14) { outColor = whipPan(vec2(-1.0,  0.0), p); return; }
+  if (uTransitionType == 15) { outColor = whipPan(vec2( 0.0,  1.0), p); return; }
+  if (uTransitionType == 16) { outColor = whipPan(vec2( 0.0, -1.0), p); return; }
+
+  // 17: Camera Flash White
+  if (uTransitionType == 17) {
+    float flash = pow(sin(p * PI), 2.2) * 1.45;
+    vec3 base = mix(texture(uFrom, vUv).rgb, texture(uTo, vUv).rgb, smoothstep(0.32, 0.68, p));
+    outColor = vec4(clamp(base + vec3(flash), 0.0, 1.0), 1.0);
+    return;
+  }
+
+  // 18: Organic Light Leak Sweep
+  if (uTransitionType == 18) {
+    float peak = sin(p * PI);
+    float sweep = exp(-pow((vUv.x - p * 1.15 + 0.08) * 3.5, 2.0));
+    vec3 leak = mix(vec3(1.0, 0.45, 0.15), vec3(1.0, 0.82, 0.45), vUv.y) * peak * (0.45 + sweep * 0.95);
+    vec3 base = mix(texture(uFrom, vUv).rgb, texture(uTo, vUv).rgb, smoothstep(0.18, 0.82, p));
+    outColor = vec4(clamp(base + leak, 0.0, 1.0), 1.0);
+    return;
+  }
+
+  // 19: Luma Key Dissolve
+  if (uTransitionType == 19) {
+    vec4 a = texture(uFrom, vUv);
+    vec4 b = texture(uTo, vUv);
+    float lum = dot(a.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float thresh = smoothstep(p * 1.2 - 0.2, p * 1.2, lum);
+    outColor = mix(b, a, thresh);
+    return;
+  }
+
+  // 20: Rotational Spin Whip Blur
+  if (uTransitionType == 20) {
+    float ang = sin(p * PI) * 1.6;
+    vec4 acc = vec4(0.0);
+    for (int i = -3; i <= 3; i++) {
+      float a = ang * (1.0 + float(i) * 0.08);
+      float c = cos(a);
+      float s = sin(a);
+      vec2 uv = mat2(c, -s, s, c) * (vUv - 0.5) + 0.5;
+      vec4 col = mix(
+        texture(uFrom, clamp(uv, 0.0, 1.0)),
+        texture(uTo, clamp(uv, 0.0, 1.0)),
+        smoothstep(0.3, 0.7, p)
+      );
+      acc += col;
+    }
+    outColor = acc / 7.0;
+    return;
+  }
+
+  // 21: Shutter Blinds
+  if (uTransitionType == 21) {
+    float band = fract(vUv.x * 10.0);
+    float m = smoothstep(p - 0.06, p + 0.06, band);
+    outColor = mix(texture(uTo, vUv), texture(uFrom, vUv), m);
+    return;
+  }
+
+  // 22: Liquid Morph Ripple
+  if (uTransitionType == 22) {
+    float d = length(vUv - 0.5);
+    float wave = sin(d * 28.0 - p * 14.0) * 0.03 * sin(p * PI);
+    vec2 dir = normalize(vUv - 0.5 + vec2(0.0001));
+    vec2 uvA = clamp(vUv + dir * wave, 0.0, 1.0);
+    vec2 uvB = clamp(vUv - dir * wave, 0.0, 1.0);
+    outColor = mix(texture(uFrom, uvA), texture(uTo, uvB), smoothstep(0.15, 0.85, p));
+    return;
+  }
+
+  // 23: RGB Glitch Slice
+  if (uTransitionType == 23) {
+    float amt = sin(p * PI);
+    float row = floor(vUv.y * 16.0);
+    float dir = mod(row, 2.0) < 0.5 ? 1.0 : -1.0;
+    float slide = dir * pow(p, 1.3) * 0.9 * (0.6 + 0.4 * rand(vec2(row, 3.0)));
+    vec2 uv = fract(vUv + vec2(slide, 0.0));
+    float chroma = 0.02 * amt;
+    vec4 src = p < 0.5 ? texture(uFrom, uv) : texture(uTo, uv);
+    float r = p < 0.5 ? texture(uFrom, fract(uv + vec2(chroma, 0.0))).r : texture(uTo, fract(uv + vec2(chroma, 0.0))).r;
+    float b = p < 0.5 ? texture(uFrom, fract(uv - vec2(chroma, 0.0))).b : texture(uTo, fract(uv - vec2(chroma, 0.0))).b;
+    outColor = vec4(r, src.g, b, 1.0);
+    return;
+  }
+
+  // 24: Split-Screen Curtain Push
+  if (uTransitionType == 24) {
+    float halfP = p * 0.5;
+    float dist = abs(vUv.x - 0.5);
+    if (dist < 0.5 - halfP) {
+      float signX = vUv.x < 0.5 ? -1.0 : 1.0;
+      vec2 uv = vec2(vUv.x - signX * halfP, vUv.y);
+      outColor = sampleClamp(uFrom, uv);
+    } else {
+      outColor = texture(uTo, vUv);
     }
     return;
   }

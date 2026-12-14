@@ -12,6 +12,7 @@ import {
   Stack,
   TextT,
 } from "@phosphor-icons/react";
+import { playheadClock } from "../engine/playheadClock";
 import { useStudioStore } from "../store/useStudioStore";
 import type { Clip, MediaAsset, Track } from "../types";
 import { InfoTip } from "./InfoTip";
@@ -148,7 +149,6 @@ function pickTickStep(pxPerSec: number): { major: number; minor: number } {
 
 export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead }) => {
   const envelope = useStudioStore((s) => s.envelope);
-  const playheadSec = useStudioStore((s) => s.localPlayhead);
   const isPlaying = useStudioStore((s) => s.isPlaying);
   const beatMarkers = useStudioStore((s) => s.beatMarkers);
   const liveAiStatus = useStudioStore((s) => s.liveAiStatus);
@@ -164,6 +164,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
   dragRef.current = drag;
   const scrollSecRef = useRef(0);
   scrollSecRef.current = scrollSec;
+  const playheadSecRef = useRef(playheadClock.getTime());
   const manualScrollWhilePlayingRef = useRef(false);
 
   const state = envelope?.state;
@@ -172,8 +173,8 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
   const totalDuration = useMemo(() => {
     if (!state) return 30;
     const maxEnd = state.clips.reduce((acc, c) => Math.max(acc, c.start_sec + c.duration_sec), 0);
-    return Math.max(30, maxEnd + Math.max(15, maxEnd * 0.08), playheadSec + 10);
-  }, [state, playheadSec]);
+    return Math.max(30, maxEnd + Math.max(15, maxEnd * 0.08), playheadSecRef.current + 10);
+  }, [state]);
 
   const visibleSec = Math.max(1, viewportWidth / pxPerSec);
   const maxScrollSec = Math.max(0, totalDuration - visibleSec * 0.65);
@@ -185,15 +186,6 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
   useEffect(() => {
     manualScrollWhilePlayingRef.current = false;
   }, [isPlaying]);
-
-  // Auto-follow playhead smoothly during playback unless user manually scrolled ahead
-  useEffect(() => {
-    if (!isPlaying || manualScrollWhilePlayingRef.current) return;
-    const cur = scrollSecRef.current;
-    if (playheadSec > cur + visibleSec * 0.9 || playheadSec < cur) {
-      setScrollSec(Math.max(0, Math.min(maxScrollSec, playheadSec - visibleSec * 0.15)));
-    }
-  }, [isPlaying, playheadSec, visibleSec, maxScrollSec]);
 
   const canvasHeight = RULER_H + (state?.tracks.length ?? 5) * TRACK_H + 12;
 
@@ -216,7 +208,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
 
   const getSnapTargets = useCallback(
     (excludeClipId?: string): number[] => {
-      const targets = [0, playheadSec, ...beatMarkers];
+      const targets = [0, playheadSecRef.current, ...beatMarkers];
       if (!state) return targets;
       for (const c of state.clips) {
         if (c.id === excludeClipId) continue;
@@ -224,7 +216,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       }
       return targets;
     },
-    [state, playheadSec, beatMarkers],
+    [state, beatMarkers],
   );
 
   const snapTime = useCallback(
@@ -246,8 +238,8 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     [getSnapTargets, pxPerSec],
   );
 
-  // Virtualized 60fps HTML5 Canvas Render (NEVER exceeds viewport width — works on 10-hour movies!)
-  useEffect(() => {
+  // Virtualized 60fps HTML5 Canvas Render (NEVER exceeds viewport width - works on 10-hour movies!)
+  const drawTimeline = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas || !state) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -597,7 +589,8 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     }
 
     // Mint Green Playhead Needle + Rounded Timecode Pill Cap
-    const phX = Math.round(timeToX(playheadSec)) + 0.5;
+    const phSec = playheadSecRef.current;
+    const phX = Math.round(timeToX(phSec)) + 0.5;
     if (phX >= -40 && phX <= viewportWidth + 40) {
       ctx.strokeStyle = "#A7E8B5";
       ctx.lineWidth = 1.6;
@@ -606,7 +599,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       ctx.lineTo(phX, canvasHeight);
       ctx.stroke();
 
-      const tcText = formatPlayheadPill(playheadSec, state.settings.fps);
+      const tcText = formatPlayheadPill(phSec, state.settings.fps);
       ctx.font = '600 9.5px "IBM Plex Mono", ui-monospace, monospace';
       const pillW = Math.ceil(ctx.measureText(tcText).width) + 12;
       const pillH = 16;
@@ -624,7 +617,6 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     ctx.restore();
   }, [
     state,
-    playheadSec,
     beatMarkers,
     liveAiStatus,
     pxPerSec,
@@ -636,6 +628,39 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     timeToX,
     xToTime,
   ]);
+
+  const drawTimelineRef = useRef(drawTimeline);
+  drawTimelineRef.current = drawTimeline;
+  const clockDrawRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    drawTimeline();
+  }, [drawTimeline]);
+
+  useEffect(() => {
+    const unsub = playheadClock.subscribe((sec) => {
+      playheadSecRef.current = sec;
+      if (isPlaying && !manualScrollWhilePlayingRef.current) {
+        const cur = scrollSecRef.current;
+        if (sec > cur + visibleSec * 0.9 || sec < cur) {
+          setScrollSec(Math.max(0, Math.min(maxScrollSec, sec - visibleSec * 0.15)));
+        }
+      }
+      if (clockDrawRafRef.current === null) {
+        clockDrawRafRef.current = requestAnimationFrame(() => {
+          clockDrawRafRef.current = null;
+          drawTimelineRef.current();
+        });
+      }
+    });
+    return () => {
+      unsub();
+      if (clockDrawRafRef.current !== null) {
+        cancelAnimationFrame(clockDrawRafRef.current);
+        clockDrawRafRef.current = null;
+      }
+    };
+  }, [isPlaying, visibleSec, maxScrollSec]);
 
   const hitTest = useCallback(
     (localX: number, localY: number): { clip: Clip; edge: "start" | "end" | "body" } | null => {

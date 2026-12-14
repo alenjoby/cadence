@@ -1,5 +1,5 @@
 use crate::runtime::AppRuntime;
-use acut_core::{Actor, Command, ColorGrade, TransitionSpec};
+use acut_core::{Actor, ColorGrade, Command, LocalAdjustment, MaskGeometry, TransitionSpec};
 use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -225,22 +225,150 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "set_clip_color",
-            "description": "Adjusts color grading parameters or assigns a 3D .cube LUT on a clip.",
+            "description": "Adjusts Lightroom-style tone/color grading parameters or assigns a 3D .cube or built-in filter LUT on a clip.",
             "inputSchema": {
                 "type": "object",
                 "required": ["clip_id"],
                 "properties": {
                     "clip_id": { "type": "string" },
+                    "exposure": { "type": "number" },
                     "brightness": { "type": "number" },
                     "contrast": { "type": "number" },
-                    "saturation": { "type": "number" },
-                    "exposure": { "type": "number" },
+                    "highlights": { "type": "number" },
+                    "shadows": { "type": "number" },
+                    "whites": { "type": "number" },
+                    "blacks": { "type": "number" },
                     "temperature": { "type": "number" },
                     "tint": { "type": "number" },
+                    "vibrance": { "type": "number" },
+                    "saturation": { "type": "number" },
+                    "clarity": { "type": "number" },
+                    "dehaze": { "type": "number" },
                     "vignette": { "type": "number" },
                     "sharpen": { "type": "number" },
+                    "fade": { "type": "number" },
                     "lut_path": { "type": "string" },
                     "lut_intensity": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "apply_filter_preset",
+            "description": "Applies one of the 20 built-in 3D LUT cinema/film filters (e.g. 'builtin:kodak_portra', 'builtin:cinestill_800t', 'builtin:teal_orange', 'builtin:moody_matte', 'none' to clear) onto a clip.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["clip_id", "filter_id"],
+                "properties": {
+                    "clip_id": { "type": "string" },
+                    "filter_id": { "type": "string", "description": "Filter LUT id from list_creative_catalog, or 'none' to clear." },
+                    "intensity": { "type": "number", "description": "Filter blend strength 0.0..=1.0 (default 0.85)." }
+                }
+            }
+        },
+        {
+            "name": "list_creative_catalog",
+            "description": "Returns all valid effect_id, transition_id, built-in 3D LUT filter_id, and Lightroom mask types supported by Cadence.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "add_adjustment_mask",
+            "description": "Adds a Lightroom Mobile-style selective local adjustment mask (radial_gradient, linear_gradient, luminance_range, or color_range) with local Light/Color/Presence sliders to a clip.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["clip_id", "kind"],
+                "properties": {
+                    "clip_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["radial_gradient", "linear_gradient", "luminance_range", "color_range"] },
+                    "invert": { "type": "boolean" },
+                    "amount": { "type": "number" },
+                    "center_x": { "type": "number" },
+                    "center_y": { "type": "number" },
+                    "radius_x": { "type": "number" },
+                    "radius_y": { "type": "number" },
+                    "rotation_deg": { "type": "number" },
+                    "start_x": { "type": "number" },
+                    "start_y": { "type": "number" },
+                    "end_x": { "type": "number" },
+                    "end_y": { "type": "number" },
+                    "feather": { "type": "number" },
+                    "min_luma": { "type": "number" },
+                    "max_luma": { "type": "number" },
+                    "smoothness": { "type": "number" },
+                    "target_hex": { "type": "string" },
+                    "tolerance": { "type": "number" },
+                    "exposure": { "type": "number" },
+                    "contrast": { "type": "number" },
+                    "highlights": { "type": "number" },
+                    "shadows": { "type": "number" },
+                    "whites": { "type": "number" },
+                    "blacks": { "type": "number" },
+                    "temperature": { "type": "number" },
+                    "tint": { "type": "number" },
+                    "saturation": { "type": "number" },
+                    "vibrance": { "type": "number" },
+                    "clarity": { "type": "number" },
+                    "dehaze": { "type": "number" },
+                    "sharpen": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "update_adjustment_mask",
+            "description": "Updates geometry, invert, enabled, or local Light/Color/Presence adjustments of an existing selective mask on a clip.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["clip_id", "mask_id"],
+                "properties": {
+                    "clip_id": { "type": "string" },
+                    "mask_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "invert": { "type": "boolean" },
+                    "amount": { "type": "number" },
+                    "center_x": { "type": "number" },
+                    "center_y": { "type": "number" },
+                    "radius_x": { "type": "number" },
+                    "radius_y": { "type": "number" },
+                    "rotation_deg": { "type": "number" },
+                    "start_x": { "type": "number" },
+                    "start_y": { "type": "number" },
+                    "end_x": { "type": "number" },
+                    "end_y": { "type": "number" },
+                    "feather": { "type": "number" },
+                    "min_luma": { "type": "number" },
+                    "max_luma": { "type": "number" },
+                    "smoothness": { "type": "number" },
+                    "target_hex": { "type": "string" },
+                    "tolerance": { "type": "number" },
+                    "exposure": { "type": "number" },
+                    "contrast": { "type": "number" },
+                    "highlights": { "type": "number" },
+                    "shadows": { "type": "number" },
+                    "whites": { "type": "number" },
+                    "blacks": { "type": "number" },
+                    "temperature": { "type": "number" },
+                    "tint": { "type": "number" },
+                    "saturation": { "type": "number" },
+                    "vibrance": { "type": "number" },
+                    "clarity": { "type": "number" },
+                    "dehaze": { "type": "number" },
+                    "sharpen": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "remove_adjustment_mask",
+            "description": "Removes a selective adjustment mask by mask_id from a clip.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["clip_id", "mask_id"],
+                "properties": {
+                    "clip_id": { "type": "string" },
+                    "mask_id": { "type": "string" }
                 }
             }
         },
@@ -706,10 +834,18 @@ pub async fn execute_mcp_tool_as(
                 contrast: args.get("contrast").and_then(|v| v.as_f64()).unwrap_or(current.contrast),
                 saturation: args.get("saturation").and_then(|v| v.as_f64()).unwrap_or(current.saturation),
                 exposure: args.get("exposure").and_then(|v| v.as_f64()).unwrap_or(current.exposure),
+                highlights: args.get("highlights").and_then(|v| v.as_f64()).unwrap_or(current.highlights),
+                shadows: args.get("shadows").and_then(|v| v.as_f64()).unwrap_or(current.shadows),
+                whites: args.get("whites").and_then(|v| v.as_f64()).unwrap_or(current.whites),
+                blacks: args.get("blacks").and_then(|v| v.as_f64()).unwrap_or(current.blacks),
                 temperature: args.get("temperature").and_then(|v| v.as_f64()).unwrap_or(current.temperature),
                 tint: args.get("tint").and_then(|v| v.as_f64()).unwrap_or(current.tint),
+                vibrance: args.get("vibrance").and_then(|v| v.as_f64()).unwrap_or(current.vibrance),
+                clarity: args.get("clarity").and_then(|v| v.as_f64()).unwrap_or(current.clarity),
+                dehaze: args.get("dehaze").and_then(|v| v.as_f64()).unwrap_or(current.dehaze),
                 vignette: args.get("vignette").and_then(|v| v.as_f64()).unwrap_or(current.vignette),
                 sharpen: args.get("sharpen").and_then(|v| v.as_f64()).unwrap_or(current.sharpen),
+                fade: args.get("fade").and_then(|v| v.as_f64()).unwrap_or(current.fade),
                 lut_path: args
                     .get("lut_path")
                     .and_then(|v| v.as_str())
@@ -725,6 +861,154 @@ pub async fn execute_mcp_tool_as(
                 Command::SetClipColor {
                     clip_id: clip_id.to_string(),
                     color,
+                },
+            ) {
+                Ok(res) => tool_text_ok(json!({ "revision": res.revision, "summary": res.summary })),
+                Err(e) => tool_text_err(e.to_string()),
+            }
+        }
+        "apply_filter_preset" => {
+            let clip_id = args.get("clip_id").and_then(|v| v.as_str()).unwrap_or("");
+            let filter_id = args.get("filter_id").and_then(|v| v.as_str()).unwrap_or("none");
+            let mut color = runtime
+                .snapshot()
+                .state
+                .clip_by_id(clip_id)
+                .map(|c| c.color.clone())
+                .unwrap_or_default();
+            if filter_id.is_empty() || filter_id == "none" {
+                color.lut_path = None;
+            } else {
+                color.lut_path = Some(filter_id.to_string());
+                color.lut_intensity = args
+                    .get("intensity")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.85)
+                    .clamp(0.0, 1.0);
+            }
+            match runtime.dispatch(
+                ai_actor,
+                Command::SetClipColor {
+                    clip_id: clip_id.to_string(),
+                    color,
+                },
+            ) {
+                Ok(res) => tool_text_ok(json!({ "revision": res.revision, "summary": res.summary })),
+                Err(e) => tool_text_err(e.to_string()),
+            }
+        }
+        "list_creative_catalog" => tool_text_ok(json!({
+            "effects": [
+                "bloom", "halation", "radial_blur", "motion_blur", "chromatic", "rgb_glitch",
+                "vhs", "crt", "fisheye", "prism", "blur", "vignette", "grain", "neon_edge",
+                "camera_shake", "letterbox", "anamorphic_flare", "light_leaks", "orton_glow",
+                "tilt_shift", "film_weave", "color_isolation", "duotone", "thermal", "halftone",
+                "underwater"
+            ],
+            "transitions": [
+                "crossfade", "directional_wipe", "circle_open", "cross_zoom", "dreamy_zoom",
+                "radial", "swirl", "glitch_displace", "burn", "pixelize", "cube_spin", "page_curl",
+                "whip_pan_left", "whip_pan_right", "whip_pan_up", "whip_pan_down", "flash_white",
+                "light_leak_sweep", "luma_fade", "spin_blur", "shutter_blinds", "morph_ripple",
+                "glitch_slice", "split_push"
+            ],
+            "filters": [
+                "builtin:teal_orange", "builtin:kodak_2383", "builtin:bleach_bypass",
+                "builtin:blockbuster_gold", "builtin:cyber_neon", "builtin:kodak_portra",
+                "builtin:cinestill_800t", "builtin:fuji_velvia", "builtin:fuji_eterna",
+                "builtin:vintage_16mm", "builtin:moody_matte", "builtin:golden_hour",
+                "builtin:arctic_cold", "builtin:emerald_cinema", "builtin:warm_pastel",
+                "builtin:noir_contrast", "builtin:silver_gelatin", "builtin:sepia_archive",
+                "builtin:infrared_aero", "builtin:sunset_vapor"
+            ],
+            "mask_kinds": [
+                "radial_gradient", "linear_gradient", "luminance_range", "color_range"
+            ]
+        })),
+        "add_adjustment_mask" => {
+            let clip_id = args.get("clip_id").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("radial_gradient");
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| match kind {
+                    "linear_gradient" => "Linear Gradient",
+                    "luminance_range" => "Luminance Range",
+                    "color_range" => "Color Range",
+                    _ => "Radial Mask",
+                })
+                .to_string();
+            let geometry = parse_mask_geometry(kind, &args, None);
+            let adjustments = merge_local_adjustments(LocalAdjustment::default(), &args);
+            let invert = args.get("invert").and_then(|v| v.as_bool());
+            let amount = args.get("amount").and_then(|v| v.as_f64());
+
+            match runtime.dispatch(
+                ai_actor,
+                Command::AddAdjustmentMask {
+                    clip_id: clip_id.to_string(),
+                    name,
+                    geometry,
+                    invert,
+                    amount,
+                    adjustments: Some(adjustments),
+                },
+            ) {
+                Ok(res) => tool_text_ok(json!({
+                    "revision": res.revision,
+                    "summary": res.summary,
+                    "mask_id": res.created_id
+                })),
+                Err(e) => tool_text_err(e.to_string()),
+            }
+        }
+        "update_adjustment_mask" => {
+            let clip_id = args.get("clip_id").and_then(|v| v.as_str()).unwrap_or("");
+            let mask_id = args.get("mask_id").and_then(|v| v.as_str()).unwrap_or("");
+            let existing = runtime
+                .snapshot()
+                .state
+                .clip_by_id(clip_id)
+                .and_then(|c| c.adjustment_masks.iter().find(|m| m.id == mask_id).cloned());
+            let Some(prev) = existing else {
+                return tool_text_err(format!("mask '{}' not found on clip '{}'", mask_id, clip_id));
+            };
+            let kind_str = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or(match &prev.geometry {
+                    MaskGeometry::RadialGradient { .. } => "radial_gradient",
+                    MaskGeometry::LinearGradient { .. } => "linear_gradient",
+                    MaskGeometry::LuminanceRange { .. } => "luminance_range",
+                    MaskGeometry::ColorRange { .. } => "color_range",
+                });
+            let next_geo = parse_mask_geometry(kind_str, &args, Some(&prev.geometry));
+            let next_adj = merge_local_adjustments(prev.adjustments, &args);
+            match runtime.dispatch(
+                ai_actor,
+                Command::UpdateAdjustmentMask {
+                    clip_id: clip_id.to_string(),
+                    mask_id: mask_id.to_string(),
+                    name: args.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    enabled: args.get("enabled").and_then(|v| v.as_bool()),
+                    invert: args.get("invert").and_then(|v| v.as_bool()),
+                    amount: args.get("amount").and_then(|v| v.as_f64()),
+                    geometry: Some(next_geo),
+                    adjustments: Some(next_adj),
+                },
+            ) {
+                Ok(res) => tool_text_ok(json!({ "revision": res.revision, "summary": res.summary })),
+                Err(e) => tool_text_err(e.to_string()),
+            }
+        }
+        "remove_adjustment_mask" => {
+            let clip_id = args.get("clip_id").and_then(|v| v.as_str()).unwrap_or("");
+            let mask_id = args.get("mask_id").and_then(|v| v.as_str()).unwrap_or("");
+            match runtime.dispatch(
+                ai_actor,
+                Command::RemoveAdjustmentMask {
+                    clip_id: clip_id.to_string(),
+                    mask_id: mask_id.to_string(),
                 },
             ) {
                 Ok(res) => tool_text_ok(json!({ "revision": res.revision, "summary": res.summary })),
@@ -849,6 +1133,103 @@ pub async fn execute_mcp_tool_as(
         }
         other => tool_text_err(format!("unknown tool: {}", other)),
     }
+}
+
+fn parse_mask_geometry(kind: &str, args: &Value, prev: Option<&MaskGeometry>) -> MaskGeometry {
+    let f = |k: &str, def: f64| args.get(k).and_then(|v| v.as_f64()).unwrap_or(def);
+    match kind {
+        "linear_gradient" => {
+            let (sx, sy, ex, ey, ft) = match prev {
+                Some(MaskGeometry::LinearGradient {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                    feather,
+                }) => (*start_x, *start_y, *end_x, *end_y, *feather),
+                _ => (0.0, -0.8, 0.0, 0.2, 0.55),
+            };
+            MaskGeometry::LinearGradient {
+                start_x: f("start_x", sx),
+                start_y: f("start_y", sy),
+                end_x: f("end_x", ex),
+                end_y: f("end_y", ey),
+                feather: f("feather", ft),
+            }
+        }
+        "luminance_range" => {
+            let (lo, hi, sm) = match prev {
+                Some(MaskGeometry::LuminanceRange {
+                    min_luma,
+                    max_luma,
+                    smoothness,
+                }) => (*min_luma, *max_luma, *smoothness),
+                _ => (0.45, 1.0, 0.22),
+            };
+            MaskGeometry::LuminanceRange {
+                min_luma: f("min_luma", lo),
+                max_luma: f("max_luma", hi),
+                smoothness: f("smoothness", sm),
+            }
+        }
+        "color_range" => {
+            let (hx, tol, sm) = match prev {
+                Some(MaskGeometry::ColorRange {
+                    target_hex,
+                    tolerance,
+                    smoothness,
+                }) => (target_hex.as_str(), *tolerance, *smoothness),
+                _ => ("#3B82F6", 0.28, 0.22),
+            };
+            MaskGeometry::ColorRange {
+                target_hex: args
+                    .get("target_hex")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(hx)
+                    .to_string(),
+                tolerance: f("tolerance", tol),
+                smoothness: f("smoothness", sm),
+            }
+        }
+        _ => {
+            let (cx, cy, rx, ry, rot, ft) = match prev {
+                Some(MaskGeometry::RadialGradient {
+                    center_x,
+                    center_y,
+                    radius_x,
+                    radius_y,
+                    rotation_deg,
+                    feather,
+                }) => (*center_x, *center_y, *radius_x, *radius_y, *rotation_deg, *feather),
+                _ => (0.0, 0.0, 0.45, 0.45, 0.0, 0.55),
+            };
+            MaskGeometry::RadialGradient {
+                center_x: f("center_x", cx),
+                center_y: f("center_y", cy),
+                radius_x: f("radius_x", rx),
+                radius_y: f("radius_y", ry),
+                rotation_deg: f("rotation_deg", rot),
+                feather: f("feather", ft),
+            }
+        }
+    }
+}
+
+fn merge_local_adjustments(mut base: LocalAdjustment, args: &Value) -> LocalAdjustment {
+    if let Some(v) = args.get("exposure").and_then(|v| v.as_f64()) { base.exposure = v; }
+    if let Some(v) = args.get("contrast").and_then(|v| v.as_f64()) { base.contrast = v; }
+    if let Some(v) = args.get("highlights").and_then(|v| v.as_f64()) { base.highlights = v; }
+    if let Some(v) = args.get("shadows").and_then(|v| v.as_f64()) { base.shadows = v; }
+    if let Some(v) = args.get("whites").and_then(|v| v.as_f64()) { base.whites = v; }
+    if let Some(v) = args.get("blacks").and_then(|v| v.as_f64()) { base.blacks = v; }
+    if let Some(v) = args.get("temperature").and_then(|v| v.as_f64()) { base.temperature = v; }
+    if let Some(v) = args.get("tint").and_then(|v| v.as_f64()) { base.tint = v; }
+    if let Some(v) = args.get("saturation").and_then(|v| v.as_f64()) { base.saturation = v; }
+    if let Some(v) = args.get("vibrance").and_then(|v| v.as_f64()) { base.vibrance = v; }
+    if let Some(v) = args.get("clarity").and_then(|v| v.as_f64()) { base.clarity = v; }
+    if let Some(v) = args.get("dehaze").and_then(|v| v.as_f64()) { base.dehaze = v; }
+    if let Some(v) = args.get("sharpen").and_then(|v| v.as_f64()) { base.sharpen = v; }
+    base
 }
 
 #[cfg(test)]
@@ -1007,5 +1388,97 @@ mod tests {
         assert!(rt.snapshot().state.clips.len() >= 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_creative_catalog_and_mask_tools() {
+        let rt = AppRuntime::new(PathBuf::from("target/test_proxies_cat"));
+        let cat = execute_mcp_tool(&rt, "list_creative_catalog", json!({})).await;
+        assert_eq!(cat["isError"], false);
+        let parsed: Value =
+            serde_json::from_str(cat["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["effects"].as_array().unwrap().len(), 26);
+        assert_eq!(parsed["transitions"].as_array().unwrap().len(), 24);
+        assert_eq!(parsed["filters"].as_array().unwrap().len(), 20);
+        assert_eq!(parsed["mask_kinds"].as_array().unwrap().len(), 4);
+
+        let asset = acut_core::MediaAsset {
+            id: "a_cat".into(),
+            path: "C:/nonexistent/demo.mp4".into(),
+            name: "demo.mp4".into(),
+            kind: acut_core::MediaKind::Video,
+            duration_sec: 10.0,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            has_audio: false,
+            video_codec: Some("h264".into()),
+            audio_codec: None,
+            thumbnail_path: None,
+            proxy_path: None,
+            proxy_ready: true,
+            waveform_peaks: vec![],
+        };
+        rt.dispatch(Actor::Human, Command::RegisterAsset { asset })
+            .unwrap();
+        let added = rt
+            .dispatch(
+                Actor::Human,
+                Command::AddMediaClip {
+                    track_id: "track_video_1".into(),
+                    asset_id: "a_cat".into(),
+                    start_sec: 0.0,
+                    duration_sec: Some(5.0),
+                    source_start_sec: None,
+                    name: None,
+                },
+            )
+            .unwrap();
+        let clip_id = added.created_id.unwrap();
+
+        let filt = execute_mcp_tool(
+            &rt,
+            "apply_filter_preset",
+            json!({ "clip_id": clip_id, "filter_id": "builtin:kodak_portra", "intensity": 0.9 }),
+        )
+        .await;
+        assert_eq!(filt["isError"], false);
+
+        let masked = execute_mcp_tool(
+            &rt,
+            "add_adjustment_mask",
+            json!({
+                "clip_id": clip_id,
+                "name": "Subject Warm",
+                "kind": "radial_gradient",
+                "exposure": 0.35,
+                "clarity": 0.25
+            }),
+        )
+        .await;
+        assert_eq!(masked["isError"], false);
+        let mask_res: Value =
+            serde_json::from_str(masked["content"][0]["text"].as_str().unwrap()).unwrap();
+        let mask_id = mask_res["mask_id"].as_str().unwrap().to_string();
+
+        let upd = execute_mcp_tool(
+            &rt,
+            "update_adjustment_mask",
+            json!({
+                "clip_id": clip_id,
+                "mask_id": mask_id,
+                "invert": true,
+                "dehaze": 0.3
+            }),
+        )
+        .await;
+        assert_eq!(upd["isError"], false);
+
+        let snap = rt.snapshot().state;
+        let clip = snap.clip_by_id(&clip_id).unwrap();
+        assert_eq!(clip.color.lut_path.as_deref(), Some("builtin:kodak_portra"));
+        assert_eq!(clip.adjustment_masks.len(), 1);
+        assert!(clip.adjustment_masks[0].invert);
+        assert!((clip.adjustment_masks[0].adjustments.dehaze - 0.3).abs() < 0.001);
     }
 }

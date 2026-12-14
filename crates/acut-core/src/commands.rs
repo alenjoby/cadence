@@ -148,6 +148,37 @@ pub enum Command {
         clip_id: String,
         mask: MaskConfig,
     },
+    AddAdjustmentMask {
+        clip_id: String,
+        name: String,
+        geometry: MaskGeometry,
+        #[serde(default)]
+        invert: Option<bool>,
+        #[serde(default)]
+        amount: Option<f64>,
+        #[serde(default)]
+        adjustments: Option<LocalAdjustment>,
+    },
+    UpdateAdjustmentMask {
+        clip_id: String,
+        mask_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        invert: Option<bool>,
+        #[serde(default)]
+        amount: Option<f64>,
+        #[serde(default)]
+        geometry: Option<MaskGeometry>,
+        #[serde(default)]
+        adjustments: Option<LocalAdjustment>,
+    },
+    RemoveAdjustmentMask {
+        clip_id: String,
+        mask_id: String,
+    },
     SetClipTransition {
         clip_id: String,
         transition: Option<TransitionSpec>,
@@ -235,6 +266,9 @@ impl Command {
             Command::SetClipColor { .. } => "set_clip_color",
             Command::SetClipChromaKey { .. } => "set_clip_chroma_key",
             Command::SetClipMask { .. } => "set_clip_mask",
+            Command::AddAdjustmentMask { .. } => "add_adjustment_mask",
+            Command::UpdateAdjustmentMask { .. } => "update_adjustment_mask",
+            Command::RemoveAdjustmentMask { .. } => "remove_adjustment_mask",
             Command::SetClipTransition { .. } => "set_clip_transition",
             Command::UpsertKeyframe { .. } => "upsert_keyframe",
             Command::RemoveKeyframe { .. } => "remove_keyframe",

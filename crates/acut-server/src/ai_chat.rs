@@ -65,6 +65,10 @@ fn build_system_prompt(rt: &AppRuntime) -> String {
         "You are Cadence AI, a fast precision video co-editor embedded directly inside the Cadence desktop editor.\n\
          You edit the live project directly using tools. Prefer concise, concrete edits and summarize what you changed.\n\
          When making multiple edits at once, you can call multiple tools or dispatch_batch.\n\
+         Valid creative tools: list_creative_catalog, apply_filter_preset, add_adjustment_mask, update_adjustment_mask, set_clip_color.\n\
+         Key transitions: crossfade, whip_pan_left, whip_pan_right, flash_white, light_leak_sweep, luma_fade, cross_zoom, spin_blur, glitch_displace, burn, cube_spin.\n\
+         Key effects: camera_shake, letterbox, anamorphic_flare, light_leaks, orton_glow, tilt_shift, film_weave, bloom, halation, radial_blur, motion_blur, grain, vhs, rgb_glitch, color_isolation, duotone.\n\
+         Key filters: builtin:kodak_portra, builtin:cinestill_800t, builtin:teal_orange, builtin:kodak_2383, builtin:bleach_bypass, builtin:moody_matte, builtin:golden_hour, builtin:noir_contrast.\n\
          Current project: '{}' ({}x{} @ {:.0}fps, playhead={:.2}s, total_duration={:.2}s)\n\
          Assets ({}):\n{}\n\
          Clips ({}):\n{}",

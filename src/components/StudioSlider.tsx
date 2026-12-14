@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import { ArrowCounterClockwise } from "@phosphor-icons/react";
 import { InfoTip } from "./InfoTip";
 
@@ -15,6 +15,7 @@ interface StudioSliderProps {
   bipolar?: boolean;
   trackGradient?: string;
   onChange: (val: number) => void;
+  onPreviewChange?: (val: number) => void;
 }
 
 /**
@@ -35,7 +36,10 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   bipolar = false,
   trackGradient,
   onChange,
+  onPreviewChange,
 }) => {
+  const draggingRef = useRef(false);
+  const draftRef = useRef(value);
   const span = Math.max(0.0001, max - min);
   const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100));
   const zeroPct = Math.max(0, Math.min(100, ((0 - min) / span) * 100));
@@ -110,8 +114,35 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
           max={max}
           step={step}
           value={value}
-          onDoubleClick={() => onChange(defaultValue)}
-          onChange={(e) => onChange(parseFloat(e.target.value))}
+          onDoubleClick={() => {
+            draggingRef.current = false;
+            onChange(defaultValue);
+          }}
+          onPointerDown={() => {
+            draggingRef.current = true;
+            draftRef.current = value;
+          }}
+          onChange={(e) => {
+            const next = parseFloat(e.target.value);
+            draftRef.current = next;
+            if (onPreviewChange && draggingRef.current) {
+              onPreviewChange(next);
+            } else {
+              onChange(next);
+            }
+          }}
+          onPointerUp={() => {
+            if (draggingRef.current) {
+              draggingRef.current = false;
+              if (onPreviewChange) onChange(draftRef.current);
+            }
+          }}
+          onPointerCancel={() => {
+            if (draggingRef.current) {
+              draggingRef.current = false;
+              if (onPreviewChange) onChange(draftRef.current);
+            }
+          }}
           className="studio-range absolute inset-0 w-full h-full cursor-pointer"
         />
       </div>

@@ -48,12 +48,77 @@ export interface ColorGrade {
   contrast: number;
   saturation: number;
   exposure: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
   temperature: number;
   tint: number;
+  vibrance: number;
+  clarity: number;
+  dehaze: number;
   vignette: number;
   sharpen: number;
+  fade: number;
   lut_path?: string | null;
   lut_intensity: number;
+}
+
+export type MaskGeometry =
+  | {
+      kind: "radial_gradient";
+      center_x: number;
+      center_y: number;
+      radius_x: number;
+      radius_y: number;
+      rotation_deg: number;
+      feather: number;
+    }
+  | {
+      kind: "linear_gradient";
+      start_x: number;
+      start_y: number;
+      end_x: number;
+      end_y: number;
+      feather: number;
+    }
+  | {
+      kind: "luminance_range";
+      min_luma: number;
+      max_luma: number;
+      smoothness: number;
+    }
+  | {
+      kind: "color_range";
+      target_hex: string;
+      tolerance: number;
+      smoothness: number;
+    };
+
+export interface LocalAdjustment {
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  temperature: number;
+  tint: number;
+  saturation: number;
+  vibrance: number;
+  clarity: number;
+  dehaze: number;
+  sharpen: number;
+}
+
+export interface AdjustmentMask {
+  id: string;
+  name: string;
+  enabled: boolean;
+  invert: boolean;
+  amount: number;
+  geometry: MaskGeometry;
+  adjustments: LocalAdjustment;
 }
 
 export interface ChromaKey {
@@ -131,6 +196,7 @@ export interface Clip {
   color: ColorGrade;
   chroma_key: ChromaKey;
   mask: MaskConfig;
+  adjustment_masks?: AdjustmentMask[];
   transition_out?: TransitionSpec | null;
   keyframes: Keyframe[];
 }

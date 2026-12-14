@@ -221,16 +221,22 @@ export class MediaPool {
         const vol = track?.muted ? 0 : computeClipVolume(clip, playheadSec);
         el.muted = !asset.has_audio || vol <= 0.004;
         el.volume = vol;
-        if (Math.abs(el.playbackRate - rate) > 0.01) {
+        const drift = Math.abs((el.currentTime || 0) - targetSec);
+        if (drift > 0.25 && !managed.seeking) {
+          this.issueCoalescedSeek(managed, targetSec);
+        } else if (drift > 0.05 && drift <= 0.25) {
+          // Gentle playbackRate micro-nudge to erase 50-250ms drift without visible frame hitch
+          const sign = targetSec > (el.currentTime || 0) ? 1.03 : 0.97;
+          const nudged = Math.max(0.25, Math.min(4.0, rate * sign));
+          try {
+            if (Math.abs(el.playbackRate - nudged) > 0.005) el.playbackRate = nudged;
+          } catch {}
+        } else if (Math.abs(el.playbackRate - rate) > 0.01) {
           try {
             el.playbackRate = rate;
           } catch {
             // Browser rejected extreme playbackRate
           }
-        }
-        const drift = Math.abs((el.currentTime || 0) - targetSec);
-        if (drift > 0.22 && !managed.seeking) {
-          this.issueCoalescedSeek(managed, targetSec);
         }
         if (el.paused && el.readyState >= 2) {
           el.play().catch(() => {});
@@ -239,6 +245,24 @@ export class MediaPool {
         if (!el.paused) el.pause();
         el.muted = true;
         this.issueCoalescedSeek(managed, targetSec);
+      }
+    }
+
+    // Lookahead pre-roll (next 1.5s): keep upcoming clip decoders pre-positioned at frame 0
+    if (isPlaying) {
+      for (const clip of state.clips) {
+        if (clip.kind.type !== "media") continue;
+        const asset = assetById.get(clip.kind.asset_id);
+        if (!asset || asset.kind === "image") continue;
+        if (clip.start_sec > playheadSec && clip.start_sec <= playheadSec + 1.5) {
+          const managed = this.getOrCreatePreviewMedia(clip, asset);
+          if (!managed.element.paused) managed.element.pause();
+          managed.element.muted = true;
+          const startTarget = computeClipMediaTime(clip, asset, clip.start_sec);
+          if (Math.abs((managed.element.currentTime || 0) - startTarget) > 0.05 && !managed.seeking) {
+            this.issueCoalescedSeek(managed, startTarget);
+          }
+        }
       }
     }
 
@@ -257,6 +281,45 @@ export class MediaPool {
         this.images.delete(assetId);
       }
     }
+  }
+
+  /**
+   * Media-Master Clock: returns the exact timeline timestamp derived from the active
+   * playing video/audio element so timeline needle and preview frames stay locked <16ms.
+   */
+  public getMasterPlaybackTime(state: ProjectState, fallbackSec: number): number | null {
+    const assetById = new Map(state.assets.map((a) => [a.id, a]));
+    const trackById = new Map(state.tracks.map((t) => [t.id, t]));
+    let fallbackAudioTime: number | null = null;
+
+    for (const clip of state.clips) {
+      if (clip.kind.type !== "media" || clip.kind.reversed) continue;
+      if (fallbackSec < clip.start_sec || fallbackSec >= clip.start_sec + clip.duration_sec) {
+        continue;
+      }
+      const managed = this.previewMedia.get(clip.id);
+      if (!managed) continue;
+      const el = managed.element;
+      if (el.paused || el.readyState < 2 || managed.seeking) continue;
+
+      const asset = assetById.get(clip.kind.asset_id);
+      if (!asset) continue;
+      const spd = Math.max(0.1, Math.min(10.0, clip.kind.speed || 1));
+      const derived = clip.start_sec + ((el.currentTime || 0) - clip.kind.source_start_sec) / spd;
+      if (!Number.isFinite(derived) || Math.abs(derived - fallbackSec) > 0.35) continue;
+
+      const tr = trackById.get(clip.track_id);
+      if (tr && tr.kind === "video" && tr.visible) {
+        return Math.max(clip.start_sec, Math.min(clip.start_sec + clip.duration_sec, derived));
+      }
+      if (fallbackAudioTime === null) {
+        fallbackAudioTime = Math.max(
+          clip.start_sec,
+          Math.min(clip.start_sec + clip.duration_sec, derived),
+        );
+      }
+    }
+    return fallbackAudioTime;
   }
 
   public pauseAll() {

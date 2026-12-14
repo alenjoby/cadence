@@ -14,9 +14,10 @@ import {
   type AiProgressEvent,
   type AiToolEvent,
 } from "../api";
+import { playheadClock } from "../engine/playheadClock";
 import type { AiConnectionInfo, Clip, MediaAsset, StateEnvelope } from "../types";
 
-export type LeftBinTab = "media" | "effects" | "titles" | "transitions";
+export type LeftBinTab = "media" | "filters" | "effects" | "titles" | "transitions";
 export type InspectorMode = "inspector" | "chat" | "activity";
 export type MediaInspectorTab = "transform" | "color" | "keymask" | "transition" | "audio";
 export type AiProviderId = "gemini" | "openai" | "anthropic" | "openrouter" | "ollama" | "custom";
@@ -75,6 +76,8 @@ interface StudioStore {
   leftBinTab: LeftBinTab;
   inspectorMode: InspectorMode;
   mediaInspectorTab: MediaInspectorTab;
+  activeAdjustmentMaskId: string | null;
+  showMaskOverlay: boolean;
   showExportModal: boolean;
   showAiModal: boolean;
   showShortcutsModal: boolean;
@@ -108,6 +111,9 @@ interface StudioStore {
   setLeftBinTab: (tab: LeftBinTab) => void;
   setInspectorMode: (mode: InspectorMode) => void;
   setMediaInspectorTab: (tab: MediaInspectorTab) => void;
+  setActiveAdjustmentMaskId: (id: string | null) => void;
+  setShowMaskOverlay: (show: boolean) => void;
+  patchClipOptimistic: (clipId: string, updater: (clip: Clip) => Clip) => void;
   setShowExportModal: (open: boolean) => void;
   setShowAiModal: (open: boolean) => void;
   setShowShortcutsModal: (open: boolean) => void;
@@ -148,6 +154,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   leftBinTab: "media",
   inspectorMode: "inspector",
   mediaInspectorTab: "transform",
+  activeAdjustmentMaskId: null,
+  showMaskOverlay: true,
   showExportModal: false,
   showAiModal: false,
   showShortcutsModal: false,
@@ -266,7 +274,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
 
   setEnvelope: (env) => set({ envelope: env }),
-  setLocalPlayhead: (sec) => set({ localPlayhead: Math.max(0, sec) }),
+  setLocalPlayhead: (sec) => {
+    const clamped = Math.max(0, sec);
+    playheadClock.setTime(clamped);
+    set({ localPlayhead: clamped });
+  },
   setIsPlaying: (playing) => set({ isPlaying: playing }),
   togglePlaying: () => set((s) => ({ isPlaying: !s.isPlaying })),
   setBeatMarkers: (markers, bpm) =>
@@ -278,6 +290,22 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   setLeftBinTab: (tab) => set({ leftBinTab: tab }),
   setInspectorMode: (mode) => set({ inspectorMode: mode }),
   setMediaInspectorTab: (tab) => set({ mediaInspectorTab: tab }),
+  setActiveAdjustmentMaskId: (id) => set({ activeAdjustmentMaskId: id }),
+  setShowMaskOverlay: (show) => set({ showMaskOverlay: show }),
+  patchClipOptimistic: (clipId, updater) =>
+    set((s) => {
+      if (!s.envelope) return {};
+      const nextClips = s.envelope.state.clips.map((c) => (c.id === clipId ? updater(c) : c));
+      return {
+        envelope: {
+          ...s.envelope,
+          state: {
+            ...s.envelope.state,
+            clips: nextClips,
+          },
+        },
+      };
+    }),
   setShowExportModal: (open) => set({ showExportModal: open }),
   setShowAiModal: (open) => set({ showAiModal: open }),
   setShowShortcutsModal: (open) => set({ showShortcutsModal: open }),

@@ -1,13 +1,16 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Aperture,
   ArrowCounterClockwise,
   ChatCircleDots,
   Diamond,
+  Eye,
+  EyeSlash,
   Faders,
   FilmStrip,
   FolderOpen,
   Palette,
+  Plus,
   Scissors,
   Selection,
   Shuffle,
@@ -19,10 +22,22 @@ import {
   Waveform,
 } from "@phosphor-icons/react";
 import { pickLutFilePath, thumbUrl } from "../api";
+import { EFFECT_CATALOG } from "../engine/effectsCatalog";
 import { BUILTIN_LUTS } from "../engine/lutParser";
+import { playheadClock } from "../engine/playheadClock";
 import { TRANSITION_PRESETS } from "../engine/transitions";
 import { useStudioStore, type MediaInspectorTab } from "../store/useStudioStore";
-import type { ChromaKey, Clip, ColorGrade, Keyframe, MaskConfig, Transform } from "../types";
+import type {
+  AdjustmentMask,
+  ChromaKey,
+  Clip,
+  ColorGrade,
+  Keyframe,
+  LocalAdjustment,
+  MaskConfig,
+  MaskGeometry,
+  Transform,
+} from "../types";
 import { AiChatPanel } from "./AiChatPanel";
 import { InfoTip } from "./InfoTip";
 import { StudioSlider } from "./StudioSlider";
@@ -31,21 +46,36 @@ interface InspectorPanelProps {
   onJumpToTime: (sec: number) => void;
 }
 
-const EFFECT_PRESETS = [
-  { id: "rgb_glitch", label: "RGB Glitch" },
-  { id: "vhs", label: "VHS Retro" },
-  { id: "bloom", label: "Cinema Bloom" },
-  { id: "halation", label: "Film Halation" },
-  { id: "radial_blur", label: "Radial Blur" },
-  { id: "chromatic", label: "Chromatic Lens" },
-  { id: "fisheye", label: "Fisheye Warp" },
-  { id: "prism", label: "Prism Split" },
-  { id: "crt", label: "CRT Monitor" },
-  { id: "blur", label: "Gaussian Blur" },
-  { id: "vignette", label: "Vignette" },
-  { id: "grain", label: "Film Grain" },
-  { id: "neon_edge", label: "Neon Edge" },
-];
+function emptyLocalAdjustments(): LocalAdjustment {
+  return {
+    exposure: 0,
+    contrast: 0,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    temperature: 0,
+    tint: 0,
+    saturation: 0,
+    vibrance: 0,
+    clarity: 0,
+    dehaze: 0,
+    sharpen: 0,
+  };
+}
+
+function defaultMaskGeometry(kind: MaskGeometry["kind"]): MaskGeometry {
+  if (kind === "linear_gradient") {
+    return { kind: "linear_gradient", start_x: 0.5, start_y: 0.12, end_x: 0.5, end_y: 0.72, feather: 0.85 };
+  }
+  if (kind === "luminance_range") {
+    return { kind: "luminance_range", min_luma: 0.45, max_luma: 0.95, smoothness: 0.15 };
+  }
+  if (kind === "color_range") {
+    return { kind: "color_range", target_hex: "#4A80C4", tolerance: 0.25, smoothness: 0.15 };
+  }
+  return { kind: "radial_gradient", center_x: 0.5, center_y: 0.5, radius_x: 0.35, radius_y: 0.35, rotation_deg: 0, feather: 0.5 };
+}
 
 const BLEND_MODES = ["normal", "screen", "multiply", "overlay", "lighten", "darken"];
 const MASK_SHAPES = ["none", "circle", "rectangle", "split", "filmstrip", "heart"];
@@ -65,12 +95,18 @@ const TEXT_ANIMATIONS = [
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) => {
   const envelope = useStudioStore((s) => s.envelope);
-  const playheadSec = useStudioStore((s) => s.localPlayhead);
   const inspectorMode = useStudioStore((s) => s.inspectorMode);
   const setInspectorMode = useStudioStore((s) => s.setInspectorMode);
   const mediaTab = useStudioStore((s) => s.mediaInspectorTab);
   const setMediaTab = useStudioStore((s) => s.setMediaInspectorTab);
+  const activeAdjustmentMaskId = useStudioStore((s) => s.activeAdjustmentMaskId);
+  const setActiveAdjustmentMaskId = useStudioStore((s) => s.setActiveAdjustmentMaskId);
+  const showMaskOverlay = useStudioStore((s) => s.showMaskOverlay);
+  const setShowMaskOverlay = useStudioStore((s) => s.setShowMaskOverlay);
+  const patchClipOptimistic = useStudioStore((s) => s.patchClipOptimistic);
   const chatSending = useStudioStore((s) => s.chatSending);
+  const [lutCategory, setLutCategory] = useState<string>("All");
+  const prevMaskCountRef = useRef<number>(0);
   const beatMarkers = useStudioStore((s) => s.beatMarkers);
   const setBeatMarkers = useStudioStore((s) => s.setBeatMarkers);
   const lastBpm = useStudioStore((s) => s.lastBpm);
@@ -116,6 +152,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
     }
   }, [selectedClipId, selectedClip, isPureAudioClip, chatSending, mediaTab, setInspectorMode, setMediaTab]);
 
+  useEffect(() => {
+    const masks = selectedClip?.adjustment_masks || [];
+    if (masks.length > prevMaskCountRef.current) {
+      const last = masks[masks.length - 1];
+      if (last) setActiveAdjustmentMaskId(last.id);
+    } else if (
+      activeAdjustmentMaskId &&
+      !masks.some((m) => m.id === activeAdjustmentMaskId)
+    ) {
+      setActiveAdjustmentMaskId(masks[0]?.id ?? null);
+    }
+    prevMaskCountRef.current = masks.length;
+  }, [selectedClip?.id, selectedClip?.adjustment_masks, activeAdjustmentMaskId, setActiveAdjustmentMaskId]);
+
   if (!envelope) return null;
 
   const updateTransform = (patch: Partial<Transform>) => {
@@ -133,6 +183,45 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
       command: "set_clip_color",
       clip_id: selectedClip.id,
       color: { ...selectedClip.color, ...patch },
+    });
+  };
+
+  const previewColor = (patch: Partial<ColorGrade>) => {
+    if (!selectedClip) return;
+    patchClipOptimistic(selectedClip.id, (c) => ({
+      ...c,
+      color: { ...c.color, ...patch },
+    }));
+  };
+
+  const previewMaskPatch = (
+    maskId: string,
+    updater: (m: AdjustmentMask) => AdjustmentMask,
+  ) => {
+    if (!selectedClip) return;
+    patchClipOptimistic(selectedClip.id, (c) => ({
+      ...c,
+      adjustment_masks: (c.adjustment_masks || []).map((m) => (m.id === maskId ? updater(m) : m)),
+    }));
+  };
+
+  const commitMaskPatch = (
+    maskId: string,
+    fields: Partial<{
+      name: string;
+      enabled: boolean;
+      invert: boolean;
+      amount: number;
+      geometry: MaskGeometry;
+      adjustments: LocalAdjustment;
+    }>,
+  ) => {
+    if (!selectedClip) return;
+    dispatch({
+      command: "update_adjustment_mask",
+      clip_id: selectedClip.id,
+      mask_id: maskId,
+      ...fields,
     });
   };
 
@@ -158,7 +247,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
     if (!selectedClip) return;
     const localTime = Math.max(
       0,
-      Math.min(selectedClip.duration_sec, playheadSec - selectedClip.start_sec),
+      Math.min(selectedClip.duration_sec, playheadClock.getTime() - selectedClip.start_sec),
     );
     const kf: Keyframe = {
       time_sec: Math.round(localTime * 1000) / 1000,
@@ -375,16 +464,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
       : activeLut
         ? activeLut.split(/[\\/]/).pop()
         : "None";
+    const visibleLuts =
+      lutCategory === "All"
+        ? BUILTIN_LUTS
+        : BUILTIN_LUTS.filter((l) => l.category === lutCategory);
 
     return (
       <div className="space-y-4">
         <div className="space-y-2.5 pb-3.5 border-b border-[var(--border-subtle)]">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5">
-              <span className="text-xs font-semibold text-[var(--text-primary)]">3D Cinema LUT</span>
+              <span className="text-xs font-semibold text-[var(--text-primary)]">3D Cinema LUTs</span>
               <InfoTip
-                title="Hardware 3D LUTs"
-                description="Applies real trilinear 3D color lookup tables on the GPU (WebGL2 sampler3D). Pick a built-in look or import any DaVinci/Adobe .cube file."
+                title="20 Hardware 3D LUTs"
+                description="Applies real 17x17x17 trilinear 3D color lookup tables on the GPU (WebGL2 sampler3D). Pick any built-in Cinema look or import a .cube file."
               />
             </div>
             <button
@@ -392,7 +485,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
               onClick={handleLoadCubeFile}
               className="h-7 px-2 rounded-[6px] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-primary)] flex items-center gap-1 transition-colors"
             >
-              <FolderOpen size={12} className="text-[var(--accent)]" /> Load .cube
+              <FolderOpen size={12} className="text-[var(--accent)]" /> .cube
             </button>
           </div>
 
@@ -400,7 +493,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
             Active: <span className="text-[var(--text-secondary)]">{lutDisplayName}</span>
           </div>
 
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="flex flex-wrap gap-1">
+            {["All", "Cinema", "Film Stock", "Moody", "Editorial", "Monochrome"].map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setLutCategory(cat)}
+                className={`px-2 py-0.5 rounded-[5px] text-[10px] border transition-colors ${
+                  lutCategory === cat
+                    ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
+                    : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 max-h-[164px] overflow-y-auto pr-0.5">
             <button
               type="button"
               onClick={() => updateColor({ lut_path: null })}
@@ -412,7 +522,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
             >
               None
             </button>
-            {BUILTIN_LUTS.map((preset) => (
+            {visibleLuts.map((preset) => (
               <button
                 key={preset.id}
                 type="button"
@@ -437,6 +547,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
               min={0}
               max={1}
               step={0.02}
+              onPreviewChange={(v) => previewColor({ lut_intensity: v })}
               onChange={(v) => updateColor({ lut_intensity: v })}
             />
           )}
@@ -444,10 +555,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
 
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold text-[var(--text-primary)]">Color Grade</span>
+            <span className="text-xs font-semibold text-[var(--text-primary)]">Pro Tone & Color</span>
             <InfoTip
-              title="Real-Time GPU Color Grade"
-              description="Every slider executes in the unified WebGL2 fragment shader so your preview and exported MP4 match pixel-for-pixel."
+              title="Real-Time GPU Lightroom Grading"
+              description="Every tonal zone and presence slider executes in the WebGL2 fragment shader so preview and exported MP4 match pixel-for-pixel."
             />
           </div>
           <button
@@ -458,10 +569,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
                 contrast: 0,
                 saturation: 0,
                 exposure: 0,
+                highlights: 0,
+                shadows: 0,
+                whites: 0,
+                blacks: 0,
                 temperature: 0,
                 tint: 0,
+                vibrance: 0,
+                clarity: 0,
+                dehaze: 0,
                 vignette: 0,
                 sharpen: 0,
+                fade: 0,
               })
             }
             className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center gap-1 transition-colors"
@@ -470,143 +589,513 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
           </button>
         </div>
 
-        <StudioSlider label="Exposure" info="Photographic stop adjustment multiplying scene luminance." value={clip.color.exposure} defaultValue={0} min={-1.5} max={1.5} step={0.02} bipolar onChange={(v) => updateColor({ exposure: v })} />
-        <StudioSlider label="Brightness" info="Linearly lifts or lowers shadow and midtone levels." value={clip.color.brightness} defaultValue={0} min={-0.5} max={0.5} step={0.01} bipolar onChange={(v) => updateColor({ brightness: v })} />
-        <StudioSlider label="Contrast" info="Expands or compresses tonal separation around middle gray." value={clip.color.contrast} defaultValue={0} min={-0.6} max={0.8} step={0.01} bipolar onChange={(v) => updateColor({ contrast: v })} />
-        <StudioSlider label="Saturation" info="Increases color richness or desaturates toward monochrome (-1.00)." value={clip.color.saturation} defaultValue={0} min={-1} max={1} step={0.02} bipolar onChange={(v) => updateColor({ saturation: v })} />
-        <StudioSlider
-          label="Temperature"
-          info="Shifts white balance cooler (blue) or warmer (amber)."
-          value={clip.color.temperature}
-          defaultValue={0}
-          min={-1}
-          max={1}
-          step={0.02}
-          bipolar
-          trackGradient="linear-gradient(90deg, #6EA8E8 0%, #C8CED8 50%, #F0AE68 100%)"
-          onChange={(v) => updateColor({ temperature: v })}
-        />
-        <StudioSlider
-          label="Tint"
-          info="Balances green-to-magenta color cast."
-          value={clip.color.tint}
-          defaultValue={0}
-          min={-1}
-          max={1}
-          step={0.02}
-          bipolar
-          trackGradient="linear-gradient(90deg, #6FD48D 0%, #C8CED8 50%, #D97BE0 100%)"
-          onChange={(v) => updateColor({ tint: v })}
-        />
-        <StudioSlider label="Sharpen" info="GPU unsharp mask enhancing micro-contrast and edge detail." value={clip.color.sharpen} defaultValue={0} min={0} max={1} step={0.02} onChange={(v) => updateColor({ sharpen: v })} />
-        <StudioSlider label="Vignette" info="Softly darkens the outer corners to focus attention toward the subject." value={clip.color.vignette} defaultValue={0} min={0} max={1} step={0.02} onChange={(v) => updateColor({ vignette: v })} />
+        <div className="space-y-2.5 pb-3 border-b border-[var(--border-subtle)]">
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Light</div>
+          <StudioSlider label="Exposure" info="Photographic stop adjustment multiplying scene luminance." value={clip.color.exposure} defaultValue={0} min={-2} max={2} step={0.02} bipolar onPreviewChange={(v) => previewColor({ exposure: v })} onChange={(v) => updateColor({ exposure: v })} />
+          <StudioSlider label="Contrast" info="Expands or compresses tonal separation around middle gray." value={clip.color.contrast} defaultValue={0} min={-1} max={1} step={0.01} bipolar onPreviewChange={(v) => previewColor({ contrast: v })} onChange={(v) => updateColor({ contrast: v })} />
+          <StudioSlider label="Highlights" info="Recovers bright sky detail or boosts specular luminance." value={clip.color.highlights ?? 0} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ highlights: v })} onChange={(v) => updateColor({ highlights: v })} />
+          <StudioSlider label="Shadows" info="Lifts dark shadow details or deepens dramatic contrast." value={clip.color.shadows ?? 0} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ shadows: v })} onChange={(v) => updateColor({ shadows: v })} />
+          <StudioSlider label="Whites" info="Sets pure white clipping headroom across brightest peaks." value={clip.color.whites ?? 0} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ whites: v })} onChange={(v) => updateColor({ whites: v })} />
+          <StudioSlider label="Blacks" info="Anchors the deepest shadow floor for punch or matte film." value={clip.color.blacks ?? 0} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ blacks: v })} onChange={(v) => updateColor({ blacks: v })} />
+          <StudioSlider label="Brightness" info="Linearly shifts midtone luminance." value={clip.color.brightness} defaultValue={0} min={-0.5} max={0.5} step={0.01} bipolar onPreviewChange={(v) => previewColor({ brightness: v })} onChange={(v) => updateColor({ brightness: v })} />
+        </div>
+
+        <div className="space-y-2.5 pb-3 border-b border-[var(--border-subtle)]">
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Color</div>
+          <StudioSlider
+            label="Temperature"
+            info="Shifts white balance cooler (blue) or warmer (amber)."
+            value={clip.color.temperature}
+            defaultValue={0}
+            min={-1}
+            max={1}
+            step={0.02}
+            bipolar
+            trackGradient="linear-gradient(90deg, #6EA8E8 0%, #C8CED8 50%, #F0AE68 100%)"
+            onPreviewChange={(v) => previewColor({ temperature: v })}
+            onChange={(v) => updateColor({ temperature: v })}
+          />
+          <StudioSlider
+            label="Tint"
+            info="Balances green-to-magenta color cast."
+            value={clip.color.tint}
+            defaultValue={0}
+            min={-1}
+            max={1}
+            step={0.02}
+            bipolar
+            trackGradient="linear-gradient(90deg, #6FD48D 0%, #C8CED8 50%, #D97BE0 100%)"
+            onPreviewChange={(v) => previewColor({ tint: v })}
+            onChange={(v) => updateColor({ tint: v })}
+          />
+          <StudioSlider label="Vibrance" info="Boosts muted tones gently without oversaturating skin tones." value={clip.color.vibrance ?? 0} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ vibrance: v })} onChange={(v) => updateColor({ vibrance: v })} />
+          <StudioSlider label="Saturation" info="Uniformly scales overall color intensity (-1.00 = B&W)." value={clip.color.saturation} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ saturation: v })} onChange={(v) => updateColor({ saturation: v })} />
+        </div>
+
+        <div className="space-y-2.5">
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Presence &amp; Finish</div>
+          <StudioSlider label="Clarity" info="Midtone local contrast boosting crisp micro-texture." value={clip.color.clarity ?? 0} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ clarity: v })} onChange={(v) => updateColor({ clarity: v })} />
+          <StudioSlider label="Dehaze" info="Cuts through haze and flat mist or adds soft atmospheric glow." value={clip.color.dehaze ?? 0} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewColor({ dehaze: v })} onChange={(v) => updateColor({ dehaze: v })} />
+          <StudioSlider label="Sharpen" info="GPU unsharp mask enhancing crisp edge detail." value={clip.color.sharpen} defaultValue={0} min={0} max={1} step={0.02} onPreviewChange={(v) => previewColor({ sharpen: v })} onChange={(v) => updateColor({ sharpen: v })} />
+          <StudioSlider label="Vignette" info="Softly darkens the outer corners to focus viewer attention." value={clip.color.vignette} defaultValue={0} min={0} max={1} step={0.02} onPreviewChange={(v) => previewColor({ vignette: v })} onChange={(v) => updateColor({ vignette: v })} />
+          <StudioSlider label="Film Fade" info="Gently lifts shadow black floor for a matte vintage analog print." value={clip.color.fade ?? 0} defaultValue={0} min={0} max={1} step={0.02} onPreviewChange={(v) => previewColor({ fade: v })} onChange={(v) => updateColor({ fade: v })} />
+        </div>
       </div>
     );
   };
 
-  const renderChromaAndMask = (clip: Clip) => (
-    <div className="space-y-5">
-      <div className="space-y-3 pb-4 border-b border-[var(--border-subtle)]">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold text-[var(--text-primary)]">GPU Chroma Key</span>
-            <InfoTip
-              title="Real-Time YCbCr Chroma Key"
-              description="Keys out green screens, blue screens, or any custom backdrop color in real time on the GPU with automatic edge spill desaturation."
-            />
-          </div>
-          <button
-            type="button"
-            onClick={() => updateChroma({ enabled: !clip.chroma_key.enabled })}
-            className={`px-2.5 py-1 rounded-[6px] text-[11px] font-medium border transition-colors ${
-              clip.chroma_key.enabled
-                ? "bg-[#46B881]/15 text-[#6AD19E] border-[#46B881]/45"
-                : "bg-[var(--bg-base)] text-[var(--text-muted)] border-[var(--border-subtle)]"
-            }`}
-          >
-            {clip.chroma_key.enabled ? "Active" : "Off"}
-          </button>
-        </div>
+  const renderChromaAndMask = (clip: Clip) => {
+    const adjMasks = clip.adjustment_masks || [];
+    const currentMask =
+      adjMasks.find((m) => m.id === activeAdjustmentMaskId) ?? adjMasks[0] ?? null;
 
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11.5px] text-[var(--text-secondary)]">Key Color</span>
-          <div className="flex items-center gap-1.5">
-            {["#00FF00", "#0000FF"].map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                onClick={() => updateChroma({ enabled: true, key_color: hex })}
-                className="w-5 h-5 rounded-[5px] border border-white/25"
-                style={{ backgroundColor: hex }}
-                title={hex === "#00FF00" ? "Green Screen" : "Blue Screen"}
+    const addNewMask = (kind: MaskGeometry["kind"], name: string) => {
+      dispatch({
+        command: "add_adjustment_mask",
+        clip_id: clip.id,
+        name: `${name} ${adjMasks.length + 1}`,
+        geometry: defaultMaskGeometry(kind),
+        adjustments: { ...emptyLocalAdjustments(), exposure: 0.25 },
+      });
+    };
+
+    const maskKindShort = (kind: MaskGeometry["kind"]) => {
+      if (kind === "radial_gradient") return "Radial";
+      if (kind === "linear_gradient") return "Linear";
+      if (kind === "luminance_range") return "Luma";
+      return "Color";
+    };
+
+    const previewLocalAdj = (patch: Partial<LocalAdjustment>) => {
+      if (!currentMask) return;
+      previewMaskPatch(currentMask.id, (m) => ({
+        ...m,
+        adjustments: { ...m.adjustments, ...patch },
+      }));
+    };
+
+    const commitLocalAdj = (patch: Partial<LocalAdjustment>) => {
+      if (!currentMask) return;
+      commitMaskPatch(currentMask.id, {
+        adjustments: { ...currentMask.adjustments, ...patch },
+      });
+    };
+
+    const previewGeom = (patch: Partial<MaskGeometry>) => {
+      if (!currentMask) return;
+      previewMaskPatch(currentMask.id, (m) => ({
+        ...m,
+        geometry: { ...m.geometry, ...patch } as MaskGeometry,
+      }));
+    };
+
+    const commitGeom = (patch: Partial<MaskGeometry>) => {
+      if (!currentMask) return;
+      commitMaskPatch(currentMask.id, {
+        geometry: { ...currentMask.geometry, ...patch } as MaskGeometry,
+      });
+    };
+
+    return (
+      <div className="space-y-5">
+        {/* Adobe Lightroom Mobile Style Selective Masking Studio */}
+        <div className="space-y-3 pb-4 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                Selective Adjustments
+              </span>
+              <InfoTip
+                title="Lightroom Selective Masks"
+                description="Layer Radial, Linear Gradient, Luminance Range, and Color Range masks with independent Light/Color/Presence sliders. Drag handles directly on the Preview stage."
               />
-            ))}
-            <input
-              type="color"
-              value={clip.chroma_key.key_color}
-              onChange={(e) => updateChroma({ enabled: true, key_color: e.target.value })}
-              className="w-7 h-6 bg-transparent cursor-pointer"
-            />
-          </div>
-        </div>
-
-        <StudioSlider label="Similarity" info="How close a pixel's chroma must be to the key color to become transparent." value={clip.chroma_key.similarity} defaultValue={0.32} min={0.05} max={0.75} step={0.01} onChange={(v) => updateChroma({ similarity: v })} />
-        <StudioSlider label="Edge Smoothness" info="Feathers the alpha transition around hair and subject outlines." value={clip.chroma_key.smoothness} defaultValue={0.08} min={0.01} max={0.4} step={0.01} onChange={(v) => updateChroma({ smoothness: v })} />
-        <StudioSlider label="Spill Suppression" info="Neutralizes green/blue color bounce along subject edges." value={clip.chroma_key.spill_suppression} defaultValue={0.5} min={0} max={1} step={0.02} onChange={(v) => updateChroma({ spill_suppression: v })} />
-      </div>
-
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold text-[var(--text-primary)]">Geometric Mask</span>
-            <InfoTip
-              title="Feathered SDF Masks"
-              description="Crops the layer into a crisp or softly feathered shape (Circle, Rectangle, Split Screen, Filmstrip, or Heart) for picture-in-picture and creative reveals."
-            />
-          </div>
-          <button
-            type="button"
-            onClick={() => updateMask({ invert: !clip.mask.invert })}
-            className={`px-2 py-0.5 rounded-[5px] text-[11px] border transition-colors ${
-              clip.mask.invert
-                ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]"
-                : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-muted)]"
-            }`}
-          >
-            Invert
-          </button>
-        </div>
-
-        <div className="grid grid-cols-3 gap-1.5">
-          {MASK_SHAPES.map((shape) => (
+            </div>
             <button
-              key={shape}
               type="button"
-              onClick={() => updateMask({ shape })}
-              className={`py-1.5 rounded-[6px] text-[11px] border capitalize transition-colors ${
-                clip.mask.shape === shape
-                  ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
-                  : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              onClick={() => setShowMaskOverlay(!showMaskOverlay)}
+              className={`px-2 py-0.5 rounded-[5px] text-[10.5px] border transition-colors ${
+                showMaskOverlay
+                  ? "bg-[#E5223E]/20 border-[#E5223E]/60 text-[#FF7B8E] font-medium"
+                  : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-muted)]"
+              }`}
+              title="Toggle ruby-red mask overlay in preview (never exported)"
+            >
+              Red Overlay
+            </button>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1">
+            {(
+              [
+                { kind: "radial_gradient", label: "Radial" },
+                { kind: "linear_gradient", label: "Linear" },
+                { kind: "luminance_range", label: "Luma" },
+                { kind: "color_range", label: "Color" },
+              ] as { kind: MaskGeometry["kind"]; label: string }[]
+            ).map((btn) => (
+              <button
+                key={btn.kind}
+                type="button"
+                onClick={() => addNewMask(btn.kind, btn.label)}
+                className="h-7 px-1.5 rounded-[7px] bg-[var(--bg-elevated)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] border border-[var(--border-subtle)] text-[10.5px] font-medium text-[var(--text-primary)] flex items-center justify-center gap-1 transition-colors"
+              >
+                <Plus size={11} />
+                <span>{btn.label}</span>
+              </button>
+            ))}
+          </div>
+
+          {adjMasks.length > 0 ? (
+            <div className="space-y-1.5">
+              {adjMasks.map((m) => {
+                const selected = currentMask?.id === m.id;
+                return (
+                  <div
+                    key={m.id}
+                    onClick={() => setActiveAdjustmentMaskId(m.id)}
+                    className={`px-2.5 py-1.5 rounded-[8px] border flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                      selected
+                        ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                        : "bg-[var(--bg-base)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="px-1.5 py-0.5 rounded-[4px] bg-[var(--bg-elevated)] text-[9.5px] font-mono text-[var(--text-secondary)] shrink-0">
+                        {maskKindShort(m.geometry.kind)}
+                      </span>
+                      <span className="text-[11px] font-medium text-[var(--text-primary)] truncate">
+                        {m.name}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        onClick={() => commitMaskPatch(m.id, { invert: !m.invert })}
+                        className={`px-1.5 py-0.5 rounded-[4px] text-[9.5px] border transition-colors ${
+                          m.invert
+                            ? "bg-[var(--accent)]/20 border-[var(--accent-border)] text-[var(--accent)]"
+                            : "border-[var(--border-subtle)] text-[var(--text-muted)]"
+                        }`}
+                        title="Invert Mask"
+                      >
+                        Inv
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => commitMaskPatch(m.id, { enabled: !m.enabled })}
+                        className="p-1 rounded-[4px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        title={m.enabled ? "Hide Mask" : "Show Mask"}
+                      >
+                        {m.enabled ? <Eye size={13} /> : <EyeSlash size={13} className="opacity-45" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          dispatch({
+                            command: "remove_adjustment_mask",
+                            clip_id: clip.id,
+                            mask_id: m.id,
+                          })
+                        }
+                        className="p-1 rounded-[4px] text-[var(--text-muted)] hover:text-[#F08080]"
+                        title="Delete Mask"
+                      >
+                        <Trash size={12} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+              Add a Radial, Linear, Luminance, or Color Range mask to grade a specific region like sky, subject, or shadows.
+            </p>
+          )}
+
+          {currentMask && (
+            <div className="p-2.5 rounded-[10px] bg-[var(--bg-base)] border border-[var(--border-subtle)] space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+                  {currentMask.name} Controls
+                </span>
+                <button
+                  type="button"
+                  onClick={() => commitMaskPatch(currentMask.id, { adjustments: emptyLocalAdjustments(), amount: 1 })}
+                  className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center gap-1"
+                >
+                  <ArrowCounterClockwise size={11} /> Reset
+                </button>
+              </div>
+
+              {currentMask.geometry.kind === "radial_gradient" && (
+                <div className="space-y-2 pb-2.5 border-b border-[var(--border-subtle)]">
+                  <div className="text-[10px] text-[var(--text-muted)]">
+                    Tip: Drag the circle handles directly on the video preview.
+                  </div>
+                  <StudioSlider
+                    label="Feather"
+                    info="Softness of the radial falloff from core to outer boundary."
+                    value={currentMask.geometry.feather}
+                    defaultValue={0.5}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    onPreviewChange={(v) => previewGeom({ feather: v })}
+                    onChange={(v) => commitGeom({ feather: v })}
+                  />
+                  <StudioSlider
+                    label="Rotation"
+                    info="Angle of the radial ellipse in degrees."
+                    value={currentMask.geometry.rotation_deg}
+                    defaultValue={0}
+                    min={-180}
+                    max={180}
+                    step={1}
+                    suffix=" deg"
+                    bipolar
+                    onPreviewChange={(v) => previewGeom({ rotation_deg: v })}
+                    onChange={(v) => commitGeom({ rotation_deg: v })}
+                  />
+                </div>
+              )}
+
+              {currentMask.geometry.kind === "linear_gradient" && (
+                <div className="space-y-2 pb-2.5 border-b border-[var(--border-subtle)]">
+                  <div className="text-[10px] text-[var(--text-muted)]">
+                    Tip: Drag the start and end pins directly on the video preview.
+                  </div>
+                  <StudioSlider
+                    label="Feather"
+                    info="Width of the linear transition band between start and end."
+                    value={currentMask.geometry.feather}
+                    defaultValue={0.85}
+                    min={0.05}
+                    max={1}
+                    step={0.02}
+                    onPreviewChange={(v) => previewGeom({ feather: v })}
+                    onChange={(v) => commitGeom({ feather: v })}
+                  />
+                </div>
+              )}
+
+              {currentMask.geometry.kind === "luminance_range" && (
+                <div className="space-y-2 pb-2.5 border-b border-[var(--border-subtle)]">
+                  <StudioSlider
+                    label="Min Luminance"
+                    info="Lowest brightness level included by this mask (0 = blacks)."
+                    value={currentMask.geometry.min_luma}
+                    defaultValue={0.45}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    onPreviewChange={(v) => previewGeom({ min_luma: v })}
+                    onChange={(v) => commitGeom({ min_luma: v })}
+                  />
+                  <StudioSlider
+                    label="Max Luminance"
+                    info="Highest brightness level included by this mask (1 = pure whites)."
+                    value={currentMask.geometry.max_luma}
+                    defaultValue={0.95}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    onPreviewChange={(v) => previewGeom({ max_luma: v })}
+                    onChange={(v) => commitGeom({ max_luma: v })}
+                  />
+                  <StudioSlider
+                    label="Smoothness"
+                    info="Softness of falloff outside the selected luminance band."
+                    value={currentMask.geometry.smoothness}
+                    defaultValue={0.15}
+                    min={0.01}
+                    max={0.5}
+                    step={0.01}
+                    onPreviewChange={(v) => previewGeom({ smoothness: v })}
+                    onChange={(v) => commitGeom({ smoothness: v })}
+                  />
+                </div>
+              )}
+
+              {currentMask.geometry.kind === "color_range" && (
+                <div className="space-y-2 pb-2.5 border-b border-[var(--border-subtle)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Target Hue</span>
+                    <div className="flex items-center gap-1.5">
+                      {["#4A80C4", "#5CA86E", "#D4886A"].map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => commitGeom({ target_hex: hex })}
+                          className="w-5 h-5 rounded-[5px] border border-white/25"
+                          style={{ backgroundColor: hex }}
+                          title={hex}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        value={currentMask.geometry.target_hex}
+                        onChange={(e) => commitGeom({ target_hex: e.target.value })}
+                        className="w-7 h-6 bg-transparent cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                  <StudioSlider
+                    label="Color Tolerance"
+                    info="How broadly similar hues are selected into the mask."
+                    value={currentMask.geometry.tolerance}
+                    defaultValue={0.25}
+                    min={0.02}
+                    max={1}
+                    step={0.02}
+                    onPreviewChange={(v) => previewGeom({ tolerance: v })}
+                    onChange={(v) => commitGeom({ tolerance: v })}
+                  />
+                  <StudioSlider
+                    label="Smoothness"
+                    info="Edge feathering between selected hues and surrounding tones."
+                    value={currentMask.geometry.smoothness}
+                    defaultValue={0.15}
+                    min={0.01}
+                    max={0.5}
+                    step={0.01}
+                    onPreviewChange={(v) => previewGeom({ smoothness: v })}
+                    onChange={(v) => commitGeom({ smoothness: v })}
+                  />
+                </div>
+              )}
+
+              <StudioSlider
+                label="Mask Amount"
+                info="Master strength multiplier for all local adjustments in this mask."
+                value={currentMask.amount}
+                defaultValue={1}
+                min={0}
+                max={2}
+                step={0.02}
+                onPreviewChange={(v) => previewMaskPatch(currentMask.id, (m) => ({ ...m, amount: v }))}
+                onChange={(v) => commitMaskPatch(currentMask.id, { amount: v })}
+              />
+
+              <StudioSlider label="Exposure" info="Local brightness stop adjustment inside mask." value={currentMask.adjustments.exposure} defaultValue={0} min={-2} max={2} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ exposure: v })} onChange={(v) => commitLocalAdj({ exposure: v })} />
+              <StudioSlider label="Contrast" info="Local tonal contrast inside mask." value={currentMask.adjustments.contrast} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ contrast: v })} onChange={(v) => commitLocalAdj({ contrast: v })} />
+              <StudioSlider label="Highlights" info="Local highlight recovery inside mask." value={currentMask.adjustments.highlights} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ highlights: v })} onChange={(v) => commitLocalAdj({ highlights: v })} />
+              <StudioSlider label="Shadows" info="Local shadow lift inside mask." value={currentMask.adjustments.shadows} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ shadows: v })} onChange={(v) => commitLocalAdj({ shadows: v })} />
+              <StudioSlider label="Whites" info="Local white point inside mask." value={currentMask.adjustments.whites} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ whites: v })} onChange={(v) => commitLocalAdj({ whites: v })} />
+              <StudioSlider label="Blacks" info="Local black depth inside mask." value={currentMask.adjustments.blacks} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ blacks: v })} onChange={(v) => commitLocalAdj({ blacks: v })} />
+              <StudioSlider label="Temp" info="Local white balance warmth inside mask." value={currentMask.adjustments.temperature} defaultValue={0} min={-1} max={1} step={0.02} bipolar trackGradient="linear-gradient(90deg, #6EA8E8 0%, #C8CED8 50%, #F0AE68 100%)" onPreviewChange={(v) => previewLocalAdj({ temperature: v })} onChange={(v) => commitLocalAdj({ temperature: v })} />
+              <StudioSlider label="Tint" info="Local green/magenta tint inside mask." value={currentMask.adjustments.tint} defaultValue={0} min={-1} max={1} step={0.02} bipolar trackGradient="linear-gradient(90deg, #6FD48D 0%, #C8CED8 50%, #D97BE0 100%)" onPreviewChange={(v) => previewLocalAdj({ tint: v })} onChange={(v) => commitLocalAdj({ tint: v })} />
+              <StudioSlider label="Saturation" info="Local color saturation inside mask." value={currentMask.adjustments.saturation} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ saturation: v })} onChange={(v) => commitLocalAdj({ saturation: v })} />
+              <StudioSlider label="Vibrance" info="Local smart vibrance inside mask." value={currentMask.adjustments.vibrance} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ vibrance: v })} onChange={(v) => commitLocalAdj({ vibrance: v })} />
+              <StudioSlider label="Clarity" info="Local midtone micro-contrast inside mask." value={currentMask.adjustments.clarity} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ clarity: v })} onChange={(v) => commitLocalAdj({ clarity: v })} />
+              <StudioSlider label="Dehaze" info="Local haze removal inside mask." value={currentMask.adjustments.dehaze} defaultValue={0} min={-1} max={1} step={0.02} bipolar onPreviewChange={(v) => previewLocalAdj({ dehaze: v })} onChange={(v) => commitLocalAdj({ dehaze: v })} />
+              <StudioSlider label="Sharpen" info="Local edge detail sharpening inside mask." value={currentMask.adjustments.sharpen} defaultValue={0} min={0} max={1} step={0.02} onPreviewChange={(v) => previewLocalAdj({ sharpen: v })} onChange={(v) => commitLocalAdj({ sharpen: v })} />
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-3 pb-4 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-[var(--text-primary)]">GPU Chroma Key</span>
+              <InfoTip
+                title="Real-Time YCbCr Chroma Key"
+                description="Keys out green screens, blue screens, or any custom backdrop color in real time on the GPU with automatic edge spill desaturation."
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => updateChroma({ enabled: !clip.chroma_key.enabled })}
+              className={`px-2.5 py-1 rounded-[6px] text-[11px] font-medium border transition-colors ${
+                clip.chroma_key.enabled
+                  ? "bg-[#46B881]/15 text-[#6AD19E] border-[#46B881]/45"
+                  : "bg-[var(--bg-base)] text-[var(--text-muted)] border-[var(--border-subtle)]"
               }`}
             >
-              {shape}
+              {clip.chroma_key.enabled ? "Active" : "Off"}
             </button>
-          ))}
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11.5px] text-[var(--text-secondary)]">Key Color</span>
+            <div className="flex items-center gap-1.5">
+              {["#00FF00", "#0000FF"].map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => updateChroma({ enabled: true, key_color: hex })}
+                  className="w-5 h-5 rounded-[5px] border border-white/25"
+                  style={{ backgroundColor: hex }}
+                  title={hex === "#00FF00" ? "Green Screen" : "Blue Screen"}
+                />
+              ))}
+              <input
+                type="color"
+                value={clip.chroma_key.key_color}
+                onChange={(e) => updateChroma({ enabled: true, key_color: e.target.value })}
+                className="w-7 h-6 bg-transparent cursor-pointer"
+              />
+            </div>
+          </div>
+
+          <StudioSlider label="Similarity" info="How close a pixel's chroma must be to the key color to become transparent." value={clip.chroma_key.similarity} defaultValue={0.32} min={0.05} max={0.75} step={0.01} onChange={(v) => updateChroma({ similarity: v })} />
+          <StudioSlider label="Edge Smoothness" info="Feathers the alpha transition around hair and subject outlines." value={clip.chroma_key.smoothness} defaultValue={0.08} min={0.01} max={0.4} step={0.01} onChange={(v) => updateChroma({ smoothness: v })} />
+          <StudioSlider label="Spill Suppression" info="Neutralizes green/blue color bounce along subject edges." value={clip.chroma_key.spill_suppression} defaultValue={0.5} min={0} max={1} step={0.02} onChange={(v) => updateChroma({ spill_suppression: v })} />
         </div>
 
-        {clip.mask.shape !== "none" && (
-          <div className="space-y-3 pt-1">
-            <StudioSlider label="Width" info="Horizontal extent of the mask shape." value={clip.mask.width} defaultValue={0.7} min={0.05} max={1.5} step={0.02} onChange={(v) => updateMask({ width: v })} />
-            <StudioSlider label="Height" info="Vertical extent of the mask shape." value={clip.mask.height} defaultValue={0.7} min={0.05} max={1.5} step={0.02} onChange={(v) => updateMask({ height: v })} />
-            <StudioSlider label="Center X" info="Horizontal mask center offset." value={clip.mask.center_x} defaultValue={0} min={-1} max={1} step={0.02} bipolar onChange={(v) => updateMask({ center_x: v })} />
-            <StudioSlider label="Center Y" info="Vertical mask center offset." value={clip.mask.center_y} defaultValue={0} min={-1} max={1} step={0.02} bipolar onChange={(v) => updateMask({ center_y: v })} />
-            <StudioSlider label="Rotation" info="Rotates the mask boundary in degrees." value={clip.mask.rotation_deg} defaultValue={0} min={-180} max={180} step={1} suffix="°" bipolar onChange={(v) => updateMask({ rotation_deg: v })} />
-            <StudioSlider label="Feather" info="Softens the mask edge for smooth seamless blending." value={clip.mask.feather} defaultValue={0} min={0} max={1} step={0.02} onChange={(v) => updateMask({ feather: v })} />
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-[var(--text-primary)]">Geometric Crop Mask</span>
+              <InfoTip
+                title="Feathered SDF Masks"
+                description="Crops the layer into a crisp or softly feathered shape (Circle, Rectangle, Split Screen, Filmstrip, or Heart) for picture-in-picture and creative reveals."
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => updateMask({ invert: !clip.mask.invert })}
+              className={`px-2 py-0.5 rounded-[5px] text-[11px] border transition-colors ${
+                clip.mask.invert
+                  ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]"
+                  : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-muted)]"
+              }`}
+            >
+              Invert
+            </button>
           </div>
-        )}
+
+          <div className="grid grid-cols-3 gap-1.5">
+            {MASK_SHAPES.map((shape) => (
+              <button
+                key={shape}
+                type="button"
+                onClick={() => updateMask({ shape })}
+                className={`py-1.5 rounded-[6px] text-[11px] border capitalize transition-colors ${
+                  clip.mask.shape === shape
+                    ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
+                    : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {shape}
+              </button>
+            ))}
+          </div>
+
+          {clip.mask.shape !== "none" && (
+            <div className="space-y-3 pt-1">
+              <StudioSlider label="Width" info="Horizontal extent of the mask shape." value={clip.mask.width} defaultValue={0.7} min={0.05} max={1.5} step={0.02} onChange={(v) => updateMask({ width: v })} />
+              <StudioSlider label="Height" info="Vertical extent of the mask shape." value={clip.mask.height} defaultValue={0.7} min={0.05} max={1.5} step={0.02} onChange={(v) => updateMask({ height: v })} />
+              <StudioSlider label="Center X" info="Horizontal mask center offset." value={clip.mask.center_x} defaultValue={0} min={-1} max={1} step={0.02} bipolar onChange={(v) => updateMask({ center_x: v })} />
+              <StudioSlider label="Center Y" info="Vertical mask center offset." value={clip.mask.center_y} defaultValue={0} min={-1} max={1} step={0.02} bipolar onChange={(v) => updateMask({ center_y: v })} />
+              <StudioSlider label="Rotation" info="Rotates the mask boundary in degrees." value={clip.mask.rotation_deg} defaultValue={0} min={-180} max={180} step={1} suffix=" deg" bipolar onChange={(v) => updateMask({ rotation_deg: v })} />
+              <StudioSlider label="Feather" info="Softens the mask edge for smooth seamless blending." value={clip.mask.feather} defaultValue={0} min={0} max={1} step={0.02} onChange={(v) => updateMask({ feather: v })} />
+            </div>
+          )}
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderTransitionControls = (clip: Clip) => {
     const active = clip.transition_out;
@@ -1006,20 +1495,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
         </div>
 
         <div className="grid grid-cols-2 gap-1.5">
-          {EFFECT_PRESETS.map((ef) => (
+          {EFFECT_CATALOG.map((ef) => (
             <button
               key={ef.id}
               type="button"
               onClick={() =>
                 dispatch({ command: "update_effect_clip", clip_id: clip.id, effect_id: ef.id })
               }
-              className={`py-1.5 px-2.5 rounded-[7px] text-[11px] border text-left transition-colors ${
+              className={`py-1.5 px-2.5 rounded-[7px] text-[11px] border text-left truncate transition-colors ${
                 ek.effect_id === ef.id
                   ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
                   : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {ef.label}
+              {ef.name}
             </button>
           ))}
         </div>

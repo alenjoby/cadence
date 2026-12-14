@@ -4,108 +4,20 @@ import {
   FilmStrip,
   FolderPlus,
   MagnifyingGlass,
-  Monitor,
   MusicNotes,
+  Palette,
   Plus,
   Shuffle,
   Sliders,
-  Television,
   TextT,
   Trash,
-  WaveSine,
 } from "@phosphor-icons/react";
 import { thumbUrl } from "../api";
+import { EFFECT_CATALOG } from "../engine/effectsCatalog";
+import { BUILTIN_LUTS } from "../engine/lutParser";
 import { TRANSITION_PRESETS } from "../engine/transitions";
 import { useStudioStore, type LeftBinTab } from "../store/useStudioStore";
 import { InfoTip } from "./InfoTip";
-
-interface EffectCatalogItem {
-  id: string;
-  name: string;
-  tag: string;
-  description: string;
-  icon: React.ReactNode;
-}
-
-const EFFECT_CATALOG: EffectCatalogItem[] = [
-  {
-    id: "bloom",
-    name: "Cinema Bloom",
-    tag: "Optics",
-    description: "Softens bright highlights into a filmic optical glow across the frame.",
-    icon: <Aperture size={14} />,
-  },
-  {
-    id: "halation",
-    name: "Film Halation",
-    tag: "Optics",
-    description: "Adds warm 35mm highlight bloom and horizontal anamorphic streaks.",
-    icon: <Aperture size={14} />,
-  },
-  {
-    id: "radial_blur",
-    name: "Radial Speed Blur",
-    tag: "Motion",
-    description: "Directional zoom blur radiating from the center for kinetic speed ramps.",
-    icon: <Aperture size={14} />,
-  },
-  {
-    id: "chromatic",
-    name: "Chromatic Lens",
-    tag: "Optics",
-    description: "Radial RGB edge dispersion simulating wide-angle vintage glass.",
-    icon: <Aperture size={14} />,
-  },
-  {
-    id: "rgb_glitch",
-    name: "RGB Glitch",
-    tag: "Digital",
-    description: "Animated horizontal scanline jitter with chromatic channel offsets.",
-    icon: <WaveSine size={14} />,
-  },
-  {
-    id: "vhs",
-    name: "VHS Retro",
-    tag: "Analog",
-    description: "Analog tape tracking wobble, soft chroma bleed, scanlines, and grain.",
-    icon: <Television size={14} />,
-  },
-  {
-    id: "crt",
-    name: "CRT Monitor",
-    tag: "Analog",
-    description: "Curved broadcast tube geometry with RGB phosphor aperture scanlines.",
-    icon: <Monitor size={14} />,
-  },
-  {
-    id: "fisheye",
-    name: "Fisheye Warp",
-    tag: "Lens",
-    description: "Ultra-wide barrel lens distortion for action and music-video framing.",
-    icon: <Aperture size={14} />,
-  },
-  {
-    id: "prism",
-    name: "Prism Split",
-    tag: "Optics",
-    description: "Mirrored geometric kaleidoscope refraction blended over your footage.",
-    icon: <Sliders size={14} />,
-  },
-  {
-    id: "grain",
-    name: "Film Grain",
-    tag: "Texture",
-    description: "Frame-by-frame animated luminance grain to unify digital footage.",
-    icon: <FilmStrip size={14} />,
-  },
-  {
-    id: "neon_edge",
-    name: "Edge Outline",
-    tag: "Stylized",
-    description: "Real-time GPU Sobel edge detection overlaid with luminous contours.",
-    icon: <Sliders size={14} />,
-  },
-];
 
 const TITLE_PRESETS = [
   {
@@ -178,6 +90,7 @@ export const LeftLibraryPanel: React.FC = () => {
   const notify = useStudioStore((s) => s.notify);
 
   const [query, setQuery] = useState("");
+  const [filterCat, setFilterCat] = useState<string>("All");
   const assets = envelope?.state.assets ?? [];
   const selectedClipId = envelope?.state.selected_clip_id;
   const selectedClip = selectedClipId
@@ -190,11 +103,23 @@ export const LeftLibraryPanel: React.FC = () => {
     return assets.filter((a) => a.name.toLowerCase().includes(q));
   }, [assets, query]);
 
+  const filteredLuts = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return BUILTIN_LUTS.filter((l) => {
+      const catOk = filterCat === "All" || l.category === filterCat;
+      const qOk = !q || l.label.toLowerCase().includes(q) || l.category.toLowerCase().includes(q);
+      return catOk && qOk;
+    });
+  }, [query, filterCat]);
+
   const filteredEffects = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return EFFECT_CATALOG;
     return EFFECT_CATALOG.filter(
-      (e) => e.name.toLowerCase().includes(q) || e.tag.toLowerCase().includes(q),
+      (e) =>
+        e.name.toLowerCase().includes(q) ||
+        e.tag.toLowerCase().includes(q) ||
+        e.description.toLowerCase().includes(q),
     );
   }, [query]);
 
@@ -207,11 +132,29 @@ export const LeftLibraryPanel: React.FC = () => {
   }, [query]);
 
   const tabs: { id: LeftBinTab; label: string; icon: React.ReactNode }[] = [
-    { id: "media", label: "Media", icon: <FilmStrip size={13} /> },
-    { id: "effects", label: "Effects", icon: <Sliders size={13} /> },
-    { id: "titles", label: "Titles", icon: <TextT size={13} /> },
-    { id: "transitions", label: "Trans", icon: <Shuffle size={13} /> },
+    { id: "media", label: "Media", icon: <FilmStrip size={12} /> },
+    { id: "filters", label: "Filters", icon: <Palette size={12} /> },
+    { id: "effects", label: "Effects", icon: <Sliders size={12} /> },
+    { id: "titles", label: "Titles", icon: <TextT size={12} /> },
+    { id: "transitions", label: "Trans", icon: <Shuffle size={12} /> },
   ];
+
+  const applyFilterToSelected = (lutId: string | null, label: string) => {
+    if (!selectedClip || selectedClip.kind.type !== "media") {
+      notify("Select a video or image clip on the timeline first to apply a filter.");
+      return;
+    }
+    dispatch({
+      command: "set_clip_color",
+      clip_id: selectedClip.id,
+      color: {
+        ...selectedClip.color,
+        lut_path: lutId,
+        lut_intensity: lutId ? Math.max(0.75, selectedClip.color.lut_intensity || 0.85) : 0,
+      },
+    });
+    notify(lutId ? `Applied ${label} look to ${selectedClip.name}` : `Cleared filter on ${selectedClip.name}`, "success");
+  };
 
   const applyTransitionToSelected = (transitionId: string, label: string) => {
     if (!selectedClip || selectedClip.kind.type !== "media") {
@@ -231,10 +174,10 @@ export const LeftLibraryPanel: React.FC = () => {
   };
 
   return (
-    <aside className="w-[272px] shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] flex flex-col min-h-0 select-none">
-      {/* 4-Tab Strip with Soft Lavender Active Underline */}
+    <aside className="w-[292px] shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] flex flex-col min-h-0 select-none">
+      {/* 5-Tab Strip with Soft Lavender Active Underline */}
       <div className="border-b border-[var(--border-subtle)] shrink-0">
-        <div className="grid grid-cols-4 h-10 px-1">
+        <div className="grid grid-cols-5 h-10 px-1">
           {tabs.map((t) => {
             const active = leftBinTab === t.id;
             return (
@@ -406,11 +349,77 @@ export const LeftLibraryPanel: React.FC = () => {
           </>
         )}
 
+        {leftBinTab === "filters" && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  3D LUT Cinema Filters
+                </span>
+                <InfoTip
+                  title="20 Real 3D LUT Looks"
+                  description="Select a video or image clip, then click any 17x17x17 WebGL2 3D LUT look to transform its color palette instantly."
+                  size={12}
+                />
+              </div>
+              {selectedClip?.color?.lut_path && (
+                <button
+                  type="button"
+                  onClick={() => applyFilterToSelected(null, "None")}
+                  className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-1">
+              {["All", "Cinema", "Film Stock", "Moody", "Editorial", "Monochrome"].map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setFilterCat(cat)}
+                  className={`px-2 py-0.5 rounded-[6px] text-[10px] border transition-colors ${
+                    filterCat === cat
+                      ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
+                      : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {filteredLuts.map((lut) => {
+                const isSelected = selectedClip?.color?.lut_path === lut.id;
+                return (
+                  <button
+                    key={lut.id}
+                    type="button"
+                    onClick={() => applyFilterToSelected(lut.id, lut.label)}
+                    className={`p-2 rounded-[9px] text-left border transition-colors ${
+                      isSelected
+                        ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]"
+                        : "bg-[var(--bg-base)] border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <div className="text-[11px] font-medium truncate">{lut.label}</div>
+                    <div className="text-[9.5px] text-[var(--text-muted)] mt-0.5 truncate">
+                      {lut.category}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {leftBinTab === "effects" && (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                GPU Shader FX
+                GPU Shader FX ({filteredEffects.length})
               </span>
               <InfoTip
                 title="GPU Shader Effects"
@@ -426,7 +435,7 @@ export const LeftLibraryPanel: React.FC = () => {
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="w-7 h-7 rounded-[8px] bg-[var(--lavender-soft)] text-[var(--lavender)] flex items-center justify-center shrink-0">
-                    {ef.icon}
+                    <Aperture size={14} />
                   </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1">

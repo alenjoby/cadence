@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CaretLeft,
   CaretRight,
@@ -10,7 +10,9 @@ import {
   SkipBack,
   Trash,
 } from "@phosphor-icons/react";
+import { playheadClock } from "../engine/playheadClock";
 import { useStudioStore } from "../store/useStudioStore";
+import type { AdjustmentMask, MaskGeometry } from "../types";
 import { InfoTip } from "./InfoTip";
 
 interface PreviewViewportProps {
@@ -33,21 +35,168 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
   onScrubPlayhead,
 }) => {
   const envelope = useStudioStore((s) => s.envelope);
-  const localPlayhead = useStudioStore((s) => s.localPlayhead);
   const isPlaying = useStudioStore((s) => s.isPlaying);
   const togglePlaying = useStudioStore((s) => s.togglePlaying);
   const webglError = useStudioStore((s) => s.webglError);
+  const activeAdjustmentMaskId = useStudioStore((s) => s.activeAdjustmentMaskId);
+  const patchClipOptimistic = useStudioStore((s) => s.patchClipOptimistic);
   const dispatch = useStudioStore((s) => s.dispatch);
   const splitSelectedAtPlayhead = useStudioStore((s) => s.splitSelectedAtPlayhead);
   const setAspectPreset = useStudioStore((s) => s.setAspectPreset);
   const importMedia = useStudioStore((s) => s.importMedia);
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const timecodeRef = useRef<HTMLSpanElement | null>(null);
+  const fps = envelope?.state.settings.fps || 30;
+
+  useEffect(() => {
+    const updateDom = (sec: number) => {
+      if (timecodeRef.current) {
+        timecodeRef.current.textContent = formatTimecode(sec, fps);
+      }
+    };
+    updateDom(playheadClock.getTime());
+    return playheadClock.subscribe(updateDom);
+  }, [fps]);
+
+  const [maskDrag, setMaskDrag] = useState<{
+    clipId: string;
+    maskId: string;
+    mode: "center" | "rx" | "ry" | "rotate" | "start" | "end" | "move_linear";
+    startPointer: { x: number; y: number };
+    origGeom: MaskGeometry;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!maskDrag) return;
+    const onMove = (e: PointerEvent) => {
+      const el = stageRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+      const dx = nx - maskDrag.startPointer.x;
+      const dy = ny - maskDrag.startPointer.y;
+      const aspect = rect.width / Math.max(1, rect.height);
+
+      let nextGeom: MaskGeometry = maskDrag.origGeom;
+      if (maskDrag.origGeom.kind === "radial_gradient") {
+        const g = maskDrag.origGeom;
+        if (maskDrag.mode === "center") {
+          nextGeom = {
+            ...g,
+            center_x: Math.max(-0.5, Math.min(1.5, g.center_x + dx)),
+            center_y: Math.max(-0.5, Math.min(1.5, g.center_y + dy)),
+          };
+        } else if (maskDrag.mode === "rx" || maskDrag.mode === "ry") {
+          const rad = (g.rotation_deg * Math.PI) / 180;
+          const vx = (nx - g.center_x) * aspect;
+          const vy = ny - g.center_y;
+          const lx = vx * Math.cos(rad) + vy * Math.sin(rad);
+          const ly = -vx * Math.sin(rad) + vy * Math.cos(rad);
+          nextGeom =
+            maskDrag.mode === "rx"
+              ? { ...g, radius_x: Math.max(0.03, Math.min(1.5, Math.abs(lx) / aspect)) }
+              : { ...g, radius_y: Math.max(0.03, Math.min(1.5, Math.abs(ly))) };
+        } else if (maskDrag.mode === "rotate") {
+          const vx = (nx - g.center_x) * aspect;
+          const vy = ny - g.center_y;
+          const deg = (Math.atan2(vy, vx) * 180) / Math.PI + 90;
+          nextGeom = { ...g, rotation_deg: Math.round(deg * 10) / 10 };
+        }
+      } else if (maskDrag.origGeom.kind === "linear_gradient") {
+        const g = maskDrag.origGeom;
+        if (maskDrag.mode === "start") {
+          nextGeom = {
+            ...g,
+            start_x: Math.max(-0.5, Math.min(1.5, g.start_x + dx)),
+            start_y: Math.max(-0.5, Math.min(1.5, g.start_y + dy)),
+          };
+        } else if (maskDrag.mode === "end") {
+          nextGeom = {
+            ...g,
+            end_x: Math.max(-0.5, Math.min(1.5, g.end_x + dx)),
+            end_y: Math.max(-0.5, Math.min(1.5, g.end_y + dy)),
+          };
+        } else if (maskDrag.mode === "move_linear") {
+          nextGeom = {
+            ...g,
+            start_x: Math.max(-0.5, Math.min(1.5, g.start_x + dx)),
+            start_y: Math.max(-0.5, Math.min(1.5, g.start_y + dy)),
+            end_x: Math.max(-0.5, Math.min(1.5, g.end_x + dx)),
+            end_y: Math.max(-0.5, Math.min(1.5, g.end_y + dy)),
+          };
+        }
+      }
+
+      patchClipOptimistic(maskDrag.clipId, (c) => ({
+        ...c,
+        adjustment_masks: (c.adjustment_masks || []).map((m) =>
+          m.id === maskDrag.maskId ? { ...m, geometry: nextGeom } : m,
+        ),
+      }));
+    };
+
+    const onUp = () => {
+      const latestClip = useStudioStore
+        .getState()
+        .envelope?.state.clips.find((c) => c.id === maskDrag.clipId);
+      const latestMask = latestClip?.adjustment_masks?.find((m) => m.id === maskDrag.maskId);
+      const finalGeom = latestMask?.geometry;
+      setMaskDrag(null);
+      if (finalGeom) {
+        dispatch({
+          command: "update_adjustment_mask",
+          clip_id: maskDrag.clipId,
+          mask_id: maskDrag.maskId,
+          geometry: finalGeom,
+        });
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp, { once: true });
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [maskDrag, patchClipOptimistic, dispatch]);
 
   if (!envelope) return null;
   const { state } = envelope;
   const selectedClip = state.selected_clip_id
     ? state.clips.find((c) => c.id === state.selected_clip_id) ?? null
     : null;
+  const activeMask: AdjustmentMask | null =
+    selectedClip && activeAdjustmentMaskId
+      ? (selectedClip.adjustment_masks || []).find((m) => m.id === activeAdjustmentMaskId) ?? null
+      : null;
   const frameStep = 1 / (state.settings.fps || 30);
+  const aspect = state.settings.width / Math.max(1, state.settings.height);
+  const vbH = 1000;
+  const vbW = Math.round(1000 * aspect);
+
+  const startMaskHandleDrag = (
+    e: React.PointerEvent,
+    mode: "center" | "rx" | "ry" | "rotate" | "start" | "end" | "move_linear",
+    geom: MaskGeometry,
+  ) => {
+    if (!selectedClip || !activeMask || !stageRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = stageRef.current.getBoundingClientRect();
+    setMaskDrag({
+      clipId: selectedClip.id,
+      maskId: activeMask.id,
+      mode,
+      startPointer: {
+        x: (e.clientX - rect.left) / Math.max(1, rect.width),
+        y: (e.clientY - rect.top) / Math.max(1, rect.height),
+      },
+      origGeom: geom,
+    });
+  };
 
   return (
     <main className="flex-1 flex flex-col min-w-0 bg-[var(--bg-void)] select-none">
@@ -59,6 +208,7 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
           </div>
         ) : (
           <div
+            ref={stageRef}
             className="relative max-w-full max-h-full rounded-[10px] overflow-hidden border border-white/[0.08] bg-[#060608] shadow-[0_20px_54px_rgba(0,0,0,0.65)]"
             style={{
               aspectRatio: `${state.settings.width} / ${state.settings.height}`,
@@ -67,6 +217,166 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
             }}
           >
             <canvas ref={canvasRef} className="w-full h-full block" />
+
+            {/* Lightroom Mobile Interactive SVG Mask Handles */}
+            {selectedClip &&
+              activeMask &&
+              activeMask.enabled &&
+              (activeMask.geometry.kind === "radial_gradient" ||
+                activeMask.geometry.kind === "linear_gradient") && (
+                <svg
+                  viewBox={`0 0 ${vbW} ${vbH}`}
+                  preserveAspectRatio="none"
+                  className="absolute inset-0 w-full h-full pointer-events-none"
+                >
+                  {activeMask.geometry.kind === "radial_gradient" &&
+                    (() => {
+                      const g = activeMask.geometry;
+                      const cx = g.center_x * vbW;
+                      const cy = g.center_y * vbH;
+                      const rx = Math.max(20, g.radius_x * vbW);
+                      const ry = Math.max(20, g.radius_y * vbH);
+                      const innerScale = Math.max(0.05, 1 - g.feather);
+                      return (
+                        <g transform={`rotate(${g.rotation_deg} ${cx} ${cy})`}>
+                          <ellipse
+                            cx={cx}
+                            cy={cy}
+                            rx={rx}
+                            ry={ry}
+                            fill="none"
+                            stroke="rgba(255,255,255,0.85)"
+                            strokeWidth={2.2}
+                            strokeDasharray="8 6"
+                          />
+                          <ellipse
+                            cx={cx}
+                            cy={cy}
+                            rx={rx * innerScale}
+                            ry={ry * innerScale}
+                            fill="none"
+                            stroke="rgba(255,255,255,0.45)"
+                            strokeWidth={1.5}
+                          />
+                          <line
+                            x1={cx}
+                            y1={cy - ry}
+                            x2={cx}
+                            y2={cy - ry - 38}
+                            stroke="rgba(255,255,255,0.75)"
+                            strokeWidth={2}
+                          />
+                          <circle
+                            cx={cx}
+                            cy={cy - ry - 38}
+                            r={11}
+                            fill="#181922"
+                            stroke="#FFFFFF"
+                            strokeWidth={2.5}
+                            className="pointer-events-auto cursor-grab"
+                            onPointerDown={(e) => startMaskHandleDrag(e, "rotate", g)}
+                          />
+                          <circle
+                            cx={cx + rx}
+                            cy={cy}
+                            r={10}
+                            fill="#181922"
+                            stroke="#FFFFFF"
+                            strokeWidth={2.5}
+                            className="pointer-events-auto cursor-ew-resize"
+                            onPointerDown={(e) => startMaskHandleDrag(e, "rx", g)}
+                          />
+                          <circle
+                            cx={cx}
+                            cy={cy + ry}
+                            r={10}
+                            fill="#181922"
+                            stroke="#FFFFFF"
+                            strokeWidth={2.5}
+                            className="pointer-events-auto cursor-ns-resize"
+                            onPointerDown={(e) => startMaskHandleDrag(e, "ry", g)}
+                          />
+                          <circle
+                            cx={cx}
+                            cy={cy}
+                            r={13}
+                            fill="rgba(229,34,62,0.9)"
+                            stroke="#FFFFFF"
+                            strokeWidth={3}
+                            className="pointer-events-auto cursor-move"
+                            onPointerDown={(e) => startMaskHandleDrag(e, "center", g)}
+                          />
+                        </g>
+                      );
+                    })()}
+                  {activeMask.geometry.kind === "linear_gradient" &&
+                    (() => {
+                      const g = activeMask.geometry;
+                      const x1 = g.start_x * vbW;
+                      const y1 = g.start_y * vbH;
+                      const x2 = g.end_x * vbW;
+                      const y2 = g.end_y * vbH;
+                      const mx = (x1 + x2) / 2;
+                      const my = (y1 + y2) / 2;
+                      const dx = x2 - x1;
+                      const dy = y2 - y1;
+                      const len = Math.max(1, Math.hypot(dx, dy));
+                      const nx = (-dy / len) * vbW;
+                      const ny = (dx / len) * vbW;
+                      return (
+                        <g>
+                          <line
+                            x1={mx - nx}
+                            y1={my - ny}
+                            x2={mx + nx}
+                            y2={my + ny}
+                            stroke="rgba(255,255,255,0.4)"
+                            strokeWidth={1.8}
+                            strokeDasharray="8 6"
+                          />
+                          <line
+                            x1={x1}
+                            y1={y1}
+                            x2={x2}
+                            y2={y2}
+                            stroke="rgba(255,255,255,0.85)"
+                            strokeWidth={2.2}
+                          />
+                          <circle
+                            cx={x1}
+                            cy={y1}
+                            r={12}
+                            fill="rgba(229,34,62,0.9)"
+                            stroke="#FFFFFF"
+                            strokeWidth={2.5}
+                            className="pointer-events-auto cursor-grab"
+                            onPointerDown={(e) => startMaskHandleDrag(e, "start", g)}
+                          />
+                          <circle
+                            cx={mx}
+                            cy={my}
+                            r={10}
+                            fill="#181922"
+                            stroke="#FFFFFF"
+                            strokeWidth={2.5}
+                            className="pointer-events-auto cursor-move"
+                            onPointerDown={(e) => startMaskHandleDrag(e, "move_linear", g)}
+                          />
+                          <circle
+                            cx={x2}
+                            cy={y2}
+                            r={12}
+                            fill="#181922"
+                            stroke="#FFFFFF"
+                            strokeWidth={2.5}
+                            className="pointer-events-auto cursor-grab"
+                            onPointerDown={(e) => startMaskHandleDrag(e, "end", g)}
+                          />
+                        </g>
+                      );
+                    })()}
+                </svg>
+              )}
 
             {state.clips.length === 0 && (
               <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-[#121318]">
@@ -153,7 +463,7 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onScrubPlayhead(Math.max(0, localPlayhead - frameStep), true)}
+              onClick={() => onScrubPlayhead(Math.max(0, playheadClock.getTime() - frameStep), true)}
               className="w-8 h-8 rounded-[8px] hover:bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors"
               title="Previous frame (Left Arrow)"
             >
@@ -175,7 +485,7 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
 
             <button
               type="button"
-              onClick={() => onScrubPlayhead(localPlayhead + frameStep, true)}
+              onClick={() => onScrubPlayhead(playheadClock.getTime() + frameStep, true)}
               className="w-8 h-8 rounded-[8px] hover:bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors"
               title="Next frame (Right Arrow)"
             >
@@ -184,8 +494,8 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
           </div>
 
           <div className="px-2.5 py-1 rounded-[8px] bg-[var(--bg-base)] border border-[var(--border-subtle)] font-mono text-[11px] tabular-nums flex items-center gap-1.5">
-            <span className="text-[var(--text-primary)]">
-              {formatTimecode(localPlayhead, state.settings.fps)}
+            <span ref={timecodeRef} className="text-[var(--text-primary)]">
+              {formatTimecode(playheadClock.getTime(), state.settings.fps)}
             </span>
             <span className="text-[var(--text-muted)]">/</span>
             <span className="text-[var(--text-muted)]">

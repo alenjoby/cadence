@@ -9,13 +9,15 @@ import { PreviewViewport } from "./components/PreviewViewport";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TopBar } from "./components/TopBar";
 import { MediaPool } from "./engine/mediaPool";
+import { playheadClock } from "./engine/playheadClock";
 import { WebGLCompositor } from "./engine/webglCompositor";
 import { useStudioStore } from "./store/useStudioStore";
 
 export default function App() {
   const envelope = useStudioStore((s) => s.envelope);
-  const localPlayhead = useStudioStore((s) => s.localPlayhead);
   const isPlaying = useStudioStore((s) => s.isPlaying);
+  const activeAdjustmentMaskId = useStudioStore((s) => s.activeAdjustmentMaskId);
+  const showMaskOverlay = useStudioStore((s) => s.showMaskOverlay);
   const showExportModal = useStudioStore((s) => s.showExportModal);
   const showAiModal = useStudioStore((s) => s.showAiModal);
   const showShortcutsModal = useStudioStore((s) => s.showShortcutsModal);
@@ -49,12 +51,16 @@ export default function App() {
     const comp = compositorRef.current;
     const pool = mediaPoolRef.current;
     if (!st || !comp || !pool) return;
-    const t = overrideSec ?? store.localPlayhead;
+    const t = overrideSec ?? playheadClock.getTime();
     const aspect = st.settings.width / Math.max(1, st.settings.height);
     const previewW = aspect >= 1 ? Math.min(1280, st.settings.width) : Math.min(720, st.settings.width);
     const previewH = Math.round(previewW / aspect);
     comp.resize(previewW, previewH);
-    comp.renderFrame(st, t, pool, { forExport: false });
+    comp.renderFrame(st, t, pool, {
+      forExport: false,
+      activeMaskId: store.activeAdjustmentMaskId,
+      showMaskOverlay: store.showMaskOverlay,
+    });
   }, []);
 
   // Initialize MediaPool once
@@ -178,10 +184,11 @@ export default function App() {
       const latest = useStudioStore.getState();
       const latestSt = latest.envelope?.state;
       if (!latestSt || !mediaPoolRef.current) return;
-      mediaPoolRef.current.syncForPreview(latestSt, latest.localPlayhead, false);
-      renderPreviewNow(latest.localPlayhead);
+      const t = playheadClock.getTime();
+      mediaPoolRef.current.syncForPreview(latestSt, t, false);
+      renderPreviewNow(t);
     });
-  }, [envelope, localPlayhead, isPlaying, renderPreviewNow]);
+  }, [envelope, activeAdjustmentMaskId, showMaskOverlay, isPlaying, renderPreviewNow]);
 
   const totalDuration = useMemo(() => {
     if (!envelope) return 0;
@@ -191,15 +198,17 @@ export default function App() {
     );
   }, [envelope]);
 
-  // Real-time 60fps playback loop
+  // Real-time 60fps playback loop driven by Media-Master Clock & playheadClock (zero React re-renders per frame)
   useEffect(() => {
     if (!isPlaying) {
       mediaPoolRef.current?.pauseAll();
+      setLocalPlayhead(playheadClock.getTime());
       return;
     }
 
     let rafId = 0;
     let lastTs = performance.now();
+    let curSec = playheadClock.getTime();
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, (now - lastTs) / 1000);
@@ -209,16 +218,23 @@ export default function App() {
       const maxDur =
         st?.clips.reduce((acc, c) => Math.max(acc, c.start_sec + c.duration_sec), 0) ?? 0;
 
-      let nextSec = store.localPlayhead + dt;
+      const rawNext = curSec + dt;
+      const masterSec =
+        st && mediaPoolRef.current
+          ? mediaPoolRef.current.getMasterPlaybackTime(st, rawNext)
+          : null;
+      let nextSec = masterSec ?? rawNext;
       if (maxDur > 0 && nextSec >= maxDur) {
         nextSec = maxDur;
+        playheadClock.setTime(nextSec);
         setLocalPlayhead(nextSec);
         setIsPlaying(false);
         dispatch({ command: "set_playhead", sec: nextSec });
         return;
       }
 
-      setLocalPlayhead(nextSec);
+      curSec = nextSec;
+      playheadClock.setTime(nextSec);
       if (st && mediaPoolRef.current) {
         mediaPoolRef.current.syncForPreview(st, nextSec, true);
         renderPreviewNow(nextSec);
@@ -319,15 +335,15 @@ export default function App() {
         setIsPlaying(true);
       } else if (e.key === "j" || e.key === "J") {
         setIsPlaying(false);
-        handleScrubPlayhead(Math.max(0, store.localPlayhead - 1), true);
+        handleScrubPlayhead(Math.max(0, playheadClock.getTime() - 1), true);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         const step = e.shiftKey ? 1.0 : 1 / (st.settings.fps || 30);
-        handleScrubPlayhead(Math.max(0, store.localPlayhead - step), true);
+        handleScrubPlayhead(Math.max(0, playheadClock.getTime() - step), true);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         const step = e.shiftKey ? 1.0 : 1 / (st.settings.fps || 30);
-        handleScrubPlayhead(store.localPlayhead + step, true);
+        handleScrubPlayhead(playheadClock.getTime() + step, true);
       } else if (mod && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
         dispatch({
