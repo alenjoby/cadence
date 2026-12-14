@@ -26,6 +26,8 @@ export const BUILTIN_LUTS: BuiltinLutPreset[] = [
   { id: "builtin:fuji_eterna", label: "Fuji Eterna 250D", category: "Film Stock", swatch: "linear-gradient(135deg,#3C4C4B,#B5B39E)" },
   { id: "builtin:vintage_16mm", label: "Vintage 16mm", category: "Film Stock", swatch: "linear-gradient(135deg,#4B3B28,#D9BC84)" },
   // Moody
+  { id: "builtin:moody_emerald", label: "Moody Emerald", category: "Moody", swatch: "linear-gradient(135deg,#0B241E,#C78E4E)" },
+  { id: "builtin:filmic_warm_matte", label: "Filmic Warm Matte", category: "Moody", swatch: "linear-gradient(135deg,#1A2221,#C8A882)" },
   { id: "builtin:moody_matte", label: "Moody Matte", category: "Moody", swatch: "linear-gradient(135deg,#202229,#7F7668)" },
   { id: "builtin:arctic_cold", label: "Arctic Cyan", category: "Moody", swatch: "linear-gradient(135deg,#122938,#82BED1)" },
   { id: "builtin:emerald_cinema", label: "Emerald Night", category: "Moody", swatch: "linear-gradient(135deg,#0D2D27,#5DA686)" },
@@ -116,11 +118,40 @@ export function buildBuiltinLut(id: string): ParsedLut3D | null {
             break;
           }
           case "builtin:kodak_portra": {
-            // Luminous warm skin tones, gentle contrast, lifted pastel shadows
-            const lift = 0.03;
-            r = sCurve(r0, 0.20) * 1.03 + lift + midW * 0.03;
-            g = sCurve(g0, 0.18) * 1.01 + lift * 0.9;
-            b = sCurve(b0, 0.15) * 0.95 + lift * 1.1;
+            // Luminous warm skin tones, gentle contrast, soft highlight shoulder
+            const lift = 0.022;
+            const roll = luma > 0.75 ? (luma - 0.75) * 0.14 : 0;
+            r = sCurve(r0, 0.22) * 0.99 + lift * 0.8 + midW * 0.022 - roll;
+            g = sCurve(g0, 0.20) * 0.985 + lift * 0.8 - roll * 0.9;
+            b = sCurve(b0, 0.17) * 0.94 + lift * 0.95 - roll * 0.6;
+            break;
+          }
+          case "builtin:moody_emerald": {
+            // Deep pine-emerald shadows, muted olive foliage, warm ochre focal pop, creamy soft sky
+            const greenDominance = Math.max(0, g0 - Math.max(r0, b0));
+            const warmDominance = Math.max(0, r0 - b0);
+            const sat = 0.74 - greenDominance * 0.28 + warmDominance * 0.22;
+            const sr = mixNum(luma, r0, sat);
+            const sg = mixNum(luma, g0, sat);
+            const sb = mixNum(luma, b0, sat);
+            const roll = luma > 0.72 ? (luma - 0.72) * 0.18 : 0;
+            const lift = 0.028;
+            r = sCurve(clamp01(sr), 0.34) * 0.93 + lift * 0.65 - shadowW * 0.07 + warmDominance * 0.075 - roll;
+            g = sCurve(clamp01(sg), 0.32) * 0.95 + lift * 1.05 + shadowW * 0.022 - greenDominance * 0.09 - roll * 0.85;
+            b = sCurve(clamp01(sb), 0.30) * 0.90 + lift * 0.95 - shadowW * 0.01 - highW * 0.02 - roll * 0.85;
+            break;
+          }
+          case "builtin:filmic_warm_matte": {
+            // Restrained cinema print with cool-neutral darks, warm earthy midtones, soft highlight rolloff
+            const sat = 0.82;
+            const sr = mixNum(luma, r0, sat);
+            const sg = mixNum(luma, g0, sat);
+            const sb = mixNum(luma, b0, sat);
+            const roll = luma > 0.74 ? (luma - 0.74) * 0.16 : 0;
+            const lift = 0.032;
+            r = sCurve(clamp01(sr), 0.30) * 0.95 + lift * 0.95 + midW * 0.025 - shadowW * 0.03 - roll;
+            g = sCurve(clamp01(sg), 0.28) * 0.94 + lift * 1.0 - roll * 0.95;
+            b = sCurve(clamp01(sb), 0.26) * 0.90 + lift * 1.05 + shadowW * 0.025 - highW * 0.03 - roll * 0.8;
             break;
           }
           case "builtin:cinestill_800t": {

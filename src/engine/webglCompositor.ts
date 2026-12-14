@@ -1851,10 +1851,15 @@ export class WebGLCompositor {
         const revealDur = Math.max(0.2, Math.min(clip.duration_sec * 0.75, content.length * 0.055));
         const chars = Math.max(1, Math.floor((Math.min(1, local / revealDur)) * content.length));
         content = content.slice(0, chars);
-      } else if (anim === "cinematic_tracking") {
+      } else if (anim === "cinematic_tracking" || anim === "editorial_fade") {
         const p = Math.min(1, local / Math.max(0.4, clip.duration_sec * 0.8));
-        animAlpha = Math.min(1, local / 0.45);
-        animScale = 0.94 + p * 0.08;
+        animAlpha = Math.min(1, local / 0.55);
+        if (anim === "editorial_fade") {
+          animOffsetY = (1 - Math.min(1, local / 0.5)) * 14 * scaleRatio;
+          animScale = 1.0;
+        } else {
+          animScale = 0.97 + p * 0.04;
+        }
       }
 
       const fontSizePx = Math.max(12, (tk.font_size || 54) * scaleRatio);
@@ -1870,7 +1875,8 @@ export class WebGLCompositor {
         (tr.flip_v ? -1 : 1) * tr.scale * animScale,
       );
 
-      ctx.font = `700 ${fontSizePx}px "${tk.font_family || "Inter"}", system-ui, sans-serif`;
+      const fontWeight = anim === "cinematic_tracking" || anim === "editorial_fade" ? 500 : 700;
+      ctx.font = `${fontWeight} ${fontSizePx}px "${tk.font_family || "Inter"}", system-ui, sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
@@ -1879,8 +1885,10 @@ export class WebGLCompositor {
       const totalH = lines.length * lineHeight;
       const trackingExtra =
         anim === "cinematic_tracking"
-          ? Math.min(1, local / Math.max(0.4, clip.duration_sec * 0.8)) * fontSizePx * 0.28
-          : 0;
+          ? Math.min(1, local / Math.max(0.4, clip.duration_sec * 0.8)) * fontSizePx * 0.24
+          : anim === "editorial_fade"
+            ? fontSizePx * 0.16
+            : 0;
       const maxW = Math.max(
         ...lines.map((l) => ctx.measureText(l).width + Math.max(0, l.length - 1) * trackingExtra),
         40,
@@ -1901,6 +1909,10 @@ export class WebGLCompositor {
       }
 
       const drawStyledGlyph = (text: string, x: number, y: number, fill: string) => {
+        ctx.save();
+        ctx.shadowColor = "rgba(0,0,0,0.45)";
+        ctx.shadowBlur = 12 * scaleRatio;
+        ctx.shadowOffsetY = 2 * scaleRatio;
         if (tk.stroke_width && tk.stroke_width > 0.2) {
           ctx.lineWidth = tk.stroke_width * 2 * scaleRatio;
           ctx.strokeStyle = tk.stroke_color || "#000000";
@@ -1909,9 +1921,10 @@ export class WebGLCompositor {
         }
         ctx.fillStyle = fill;
         ctx.fillText(text, x, y);
+        ctx.restore();
       };
 
-      if (anim === "wave" || anim === "cinematic_tracking") {
+      if (anim === "wave" || anim === "cinematic_tracking" || anim === "editorial_fade") {
         lines.forEach((line, idx) => {
           const ly = -totalH / 2 + lineHeight * (idx + 0.5);
           const chars = Array.from(line);

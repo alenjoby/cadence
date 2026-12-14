@@ -134,6 +134,8 @@ pub const FILTER_IDS: &[&str] = &[
     "builtin:sepia_archive",
     "builtin:infrared_aero",
     "builtin:sunset_vapor",
+    "builtin:moody_emerald",
+    "builtin:filmic_warm_matte",
 ];
 
 /// Consolidated 5-tool MCP specification (~900 tokens total instead of ~4,500+ across 28 tools)
@@ -149,13 +151,15 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "what": {
                         "type": "string",
-                        "enum": ["summary", "clip", "catalog", "log", "frame", "silences", "scenes", "beats"]
+                        "enum": ["summary", "clip", "catalog", "log", "frame", "storyboard", "silences", "scenes", "beats"]
                     },
                     "clip_id": { "type": "string" },
                     "asset_id": { "type": "string" },
                     "category": { "type": "string", "enum": ["all", "effects", "transitions", "filters", "masks"] },
                     "time_sec": { "type": "number" },
                     "max_width": { "type": "integer", "description": "Default 512" },
+                    "cols": { "type": "integer", "description": "Storyboard grid cols (default 3)" },
+                    "rows": { "type": "integer", "description": "Storyboard grid rows (default 3)" },
                     "limit": { "type": "integer" },
                     "noise_db": { "type": "number" },
                     "min_duration_sec": { "type": "number" },
@@ -549,7 +553,58 @@ fn serialize_sparse_summary(env: &StateEnvelope) -> Value {
     out.insert("undo".into(), json!(env.can_undo));
     out.insert("redo".into(), json!(env.can_redo));
     out.insert("undo_ai".into(), json!(env.can_undo_ai));
+    let warnings = compute_timeline_warnings(st);
+    if !warnings.is_empty() {
+        out.insert("warnings".into(), json!(warnings));
+    }
     Value::Object(out)
+}
+
+fn compute_timeline_warnings(st: &ProjectState) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for tr in &st.tracks {
+        if tr.kind != TrackKind::Video {
+            continue;
+        }
+        let mut clips: Vec<&acut_core::Clip> = st
+            .clips
+            .iter()
+            .filter(|c| c.track_id == tr.id)
+            .collect();
+        clips.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        for pair in clips.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let a_end = a.start_sec + a.duration_sec;
+            let gap = b.start_sec - a_end;
+            if gap > 0.05 {
+                warnings.push(format!(
+                    "black gap ({:.2}s) on {} between '{}' and '{}'",
+                    gap, tr.id, a.id, b.id
+                ));
+            } else if gap < -0.05 {
+                warnings.push(format!(
+                    "overlap ({:.2}s) on {} between '{}' and '{}'",
+                    -gap, tr.id, a.id, b.id
+                ));
+            }
+            if a.transition_out.is_some() && gap > 0.08 {
+                warnings.push(format!(
+                    "transition on '{}' has no adjacent next clip (gap {:.2}s)",
+                    a.id, gap
+                ));
+            }
+        }
+    }
+    for c in &st.clips {
+        if c.keyframes.len() == 1 {
+            warnings.push(format!(
+                "clip '{}' has only 1 keyframe (add both start and end keyframes to animate)",
+                c.id
+            ));
+        }
+    }
+    warnings
 }
 
 fn compact_receipt(res: &DispatchResult) -> Value {
@@ -562,6 +617,10 @@ fn compact_receipt(res: &DispatchResult) -> Value {
     }
     if !res.summary.is_empty() {
         m.insert("msg".into(), json!(res.summary));
+    }
+    let warnings = compute_timeline_warnings(&res.state);
+    if !warnings.is_empty() {
+        m.insert("warnings".into(), json!(warnings));
     }
     Value::Object(m)
 }
@@ -861,19 +920,56 @@ async fn handle_inspect(runtime: &AppRuntime, args: &Value) -> Value {
             let time_sec = args.get("time_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let max_width = args.get("max_width").and_then(|v| v.as_u64()).unwrap_or(512) as u32;
             match runtime.inspect_frame(time_sec, max_width).await {
-                Ok(frame) => json!({
+                Ok(frame) => {
+                    let mut meta = json!({
+                        "src": frame.source,
+                        "t": round3(frame.time_sec),
+                        "w": max_width
+                    });
+                    if let Some(sc) = frame.scopes {
+                        meta["avg_luma"] = json!(round3(sc.avg_luma));
+                        meta["hi_clip_pct"] = json!(round3(sc.hi_clip_pct));
+                        meta["sh_crush_pct"] = json!(round3(sc.sh_crush_pct));
+                    }
+                    json!({
+                        "content": [
+                            {
+                                "type": "image",
+                                "data": frame.base64_jpeg,
+                                "mimeType": frame.mime_type
+                            },
+                            {
+                                "type": "text",
+                                "text": serde_json::to_string(&meta).unwrap_or_default()
+                            }
+                        ],
+                        "isError": false
+                    })
+                }
+                Err(e) => tool_text_err(e),
+            }
+        }
+        "storyboard" => {
+            let asset_id = args.get("asset_id").and_then(|v| v.as_str());
+            let clip_id = args.get("clip_id").and_then(|v| v.as_str());
+            let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(3) as u32;
+            let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(3) as u32;
+            match runtime.inspect_storyboard(asset_id, clip_id, cols, rows).await {
+                Ok(sheet) => json!({
                     "content": [
                         {
                             "type": "image",
-                            "data": frame.base64_jpeg,
-                            "mimeType": frame.mime_type
+                            "data": sheet.base64_jpeg,
+                            "mimeType": sheet.mime_type
                         },
                         {
                             "type": "text",
                             "text": serde_json::to_string(&json!({
-                                "src": frame.source,
-                                "t": round3(frame.time_sec),
-                                "w": max_width
+                                "asset_id": sheet.asset_id,
+                                "name": sheet.asset_name,
+                                "dur": round3(sheet.duration_sec),
+                                "grid": format!("{}x{}", sheet.cols, sheet.rows),
+                                "timestamps": sheet.timestamps
                             })).unwrap_or_default()
                         }
                     ],
@@ -2074,7 +2170,7 @@ mod tests {
             serde_json::from_str(cat["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(parsed["effects"].as_array().unwrap().len(), 26);
         assert_eq!(parsed["transitions"].as_array().unwrap().len(), 24);
-        assert_eq!(parsed["filters"].as_array().unwrap().len(), 20);
+        assert_eq!(parsed["filters"].as_array().unwrap().len(), 22);
         assert_eq!(parsed["mask_kinds"].as_array().unwrap().len(), 4);
 
         let asset = acut_core::MediaAsset {

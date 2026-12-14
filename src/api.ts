@@ -242,10 +242,17 @@ export interface BeatAnalysisResult {
   count: number;
 }
 
+export interface FrameScopes {
+  avg_luma: number;
+  hi_clip_pct: number;
+  sh_crush_pct: number;
+}
+
 export async function replyFrameCapture(
   requestId: string,
   base64Jpeg: string | null,
   error?: string,
+  scopes?: FrameScopes,
 ): Promise<void> {
   await fetch(`${HTTP_BASE}/api/inspect_frame/reply/${encodeURIComponent(requestId)}`, {
     method: "POST",
@@ -253,6 +260,7 @@ export async function replyFrameCapture(
     body: JSON.stringify({
       base64_jpeg: base64Jpeg,
       error: error ?? null,
+      scopes: scopes ?? null,
     }),
   }).catch(() => {});
 }

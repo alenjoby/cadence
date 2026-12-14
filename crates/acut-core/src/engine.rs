@@ -835,28 +835,55 @@ fn apply_mutation(
                 .clone();
             ensure_track_unlocked(state, &clip_copy.track_id)?;
             let safe_speed = speed.clamp(0.1, 10.0);
+            let is_video_track = state
+                .tracks
+                .iter()
+                .find(|t| t.id == clip_copy.track_id)
+                .map(|t| t.kind == TrackKind::Video)
+                .unwrap_or(false);
+            let old_end = clip_copy.start_sec + clip_copy.duration_sec;
 
-            let clip = state
-                .clips
-                .iter_mut()
-                .find(|c| c.id == clip_id)
-                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-            if let ClipKind::Media {
-                speed: ref mut old_speed,
-                reversed: ref mut rev,
-                ..
-            } = clip.kind
-            {
-                let ratio = *old_speed / safe_speed;
-                *old_speed = safe_speed;
-                if let Some(r) = reversed {
-                    *rev = r;
+            let (clip_name, delta) = {
+                let clip = state
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.id == clip_id)
+                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                if let ClipKind::Media {
+                    speed: ref mut old_speed,
+                    reversed: ref mut rev,
+                    ..
+                } = clip.kind
+                {
+                    let ratio = *old_speed / safe_speed;
+                    *old_speed = safe_speed;
+                    if let Some(r) = reversed {
+                        *rev = r;
+                    }
+                    let old_dur = clip.duration_sec;
+                    clip.duration_sec = (old_dur * ratio).clamp(0.2, MAX_CLIP_DURATION_SEC);
+                    (clip.name.clone(), clip.duration_sec - old_dur)
+                } else {
+                    return Err(CoreError::InvalidOperation(
+                        "speed only applies to media clips".into(),
+                    ));
                 }
-                clip.duration_sec = (clip.duration_sec * ratio).clamp(0.2, MAX_CLIP_DURATION_SEC);
-                Ok((format!("Set '{}' speed to {:.2}x", clip.name, safe_speed), None))
-            } else {
-                Err(CoreError::InvalidOperation("speed only applies to media clips".into()))
+            };
+
+            // Magnetic ripple-shift subsequent clips on primary Video tracks so speed changes
+            // never leave accidental black gaps or overlapping clips.
+            if is_video_track && delta.abs() > 1e-4 {
+                for other in state.clips.iter_mut() {
+                    if other.track_id == clip_copy.track_id
+                        && other.id != clip_id
+                        && other.start_sec >= old_end - 0.05
+                    {
+                        other.start_sec = (other.start_sec + delta).max(0.0);
+                    }
+                }
             }
+
+            Ok((format!("Set '{}' speed to {:.2}x", clip_name, safe_speed), None))
         }
         Command::SetClipAudio {
             clip_id,

@@ -489,6 +489,59 @@ pub fn extract_frame_jpeg_base64(
     Ok(encode_base64(&output.stdout))
 }
 
+/// Renders a compact single-image contact sheet (default 3x3 grid) spanning a media file
+/// so AI agents can understand the full visual arc of a video in 1 vision call.
+pub fn extract_storyboard_jpeg_base64(
+    source_path: impl AsRef<Path>,
+    duration_sec: f64,
+    cols: u32,
+    rows: u32,
+    tile_width: u32,
+) -> Result<(String, Vec<f64>), MediaError> {
+    let src = source_path.as_ref();
+    if !src.exists() {
+        return Err(MediaError::FileNotFound(src.display().to_string()));
+    }
+    let c = cols.clamp(2, 4);
+    let r = rows.clamp(2, 4);
+    let count = (c * r) as usize;
+    let tw = tile_width.clamp(128, 320);
+    let dur = duration_sec.max(0.5);
+    let fps = (count as f64 / dur).max(0.02);
+
+    let filter = format!("fps={:.5},scale={}:-2,tile={}x{}", fps, tw, c, r);
+    let output = ProcessCommand::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(src)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &filter,
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "6",
+            "pipe:1",
+        ])
+        .output()
+        .map_err(|e| MediaError::FfmpegFailed(format!("could not spawn ffmpeg: {}", e)))?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(MediaError::FfmpegFailed(
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ));
+    }
+
+    let step = dur / count as f64;
+    let timestamps: Vec<f64> = (0..count)
+        .map(|i| (((i as f64 + 0.5) * step) * 100.0).round() / 100.0)
+        .collect();
+    Ok((encode_base64(&output.stdout), timestamps))
+}
+
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);

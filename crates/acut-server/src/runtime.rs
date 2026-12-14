@@ -1,7 +1,8 @@
 use crate::export::ExportManager;
 use acut_core::{
     detect_beats, detect_scenes, detect_silences, extract_audio_waveform_cancellable,
-    extract_frame_jpeg_base64, generate_scrub_proxy_smart_cancellable,
+    extract_frame_jpeg_base64, extract_storyboard_jpeg_base64,
+    generate_scrub_proxy_smart_cancellable,
     generate_thumbnail_cancellable, is_web_native_video, probe_media, ActionLogEntry, Actor,
     BeatAnalysis, ClipKind, Command, CoreError, DispatchResult, EditorEngine, MediaAsset,
     MediaKind, ProjectState, SceneAnalysis, SilenceAnalysis,
@@ -25,9 +26,30 @@ pub struct StateEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameScopes {
+    pub avg_luma: f64,
+    pub hi_clip_pct: f64,
+    pub sh_crush_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InspectedFrame {
     pub source: String,
     pub time_sec: f64,
+    pub mime_type: String,
+    pub base64_jpeg: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<FrameScopes>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardSheet {
+    pub asset_id: String,
+    pub asset_name: String,
+    pub duration_sec: f64,
+    pub cols: u32,
+    pub rows: u32,
+    pub timestamps: Vec<f64>,
     pub mime_type: String,
     pub base64_jpeg: String,
 }
@@ -63,7 +85,8 @@ pub enum EngineEvent {
     },
 }
 
-type FrameWaiterMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>>;
+type FrameWaiterMap =
+    Arc<Mutex<HashMap<String, oneshot::Sender<Result<(String, Option<FrameScopes>), String>>>>>;
 
 struct AssetJobEntry {
     cancel: Arc<AtomicBool>,
@@ -283,7 +306,7 @@ impl AppRuntime {
     pub fn complete_frame_capture(
         &self,
         request_id: &str,
-        result: Result<String, String>,
+        result: Result<(String, Option<FrameScopes>), String>,
     ) -> bool {
         if let Some(tx) = self.frame_waiters.lock().unwrap().remove(request_id) {
             let _ = tx.send(result);
@@ -320,12 +343,13 @@ impl AppRuntime {
             let waited = tokio::time::timeout(std::time::Duration::from_millis(3500), rx).await;
             self.frame_waiters.lock().unwrap().remove(&request_id);
 
-            if let Ok(Ok(Ok(b64))) = waited {
+            if let Ok(Ok(Ok((b64, scopes)))) = waited {
                 return Ok(InspectedFrame {
                     source: "webgl_compositor".to_string(),
                     time_sec: t,
                     mime_type: "image/jpeg".to_string(),
                     base64_jpeg: b64,
+                    scopes,
                 });
             }
         }
@@ -380,6 +404,48 @@ impl AppRuntime {
         Ok(InspectedFrame {
             source: "ffmpeg_fallback".to_string(),
             time_sec: t,
+            mime_type: "image/jpeg".to_string(),
+            base64_jpeg: b64,
+            scopes: None,
+        })
+    }
+
+    pub async fn inspect_storyboard(
+        &self,
+        asset_id: Option<&str>,
+        clip_id: Option<&str>,
+        cols: u32,
+        rows: u32,
+    ) -> Result<StoryboardSheet, String> {
+        let asset = match self.resolve_target_asset(asset_id, clip_id) {
+            Ok(a) => a,
+            Err(_) => {
+                let st = self.snapshot().state;
+                st.assets
+                    .iter()
+                    .find(|a| a.kind == MediaKind::Video)
+                    .cloned()
+                    .ok_or_else(|| "no video asset found in project for storyboard".to_string())?
+            }
+        };
+        let path = asset.path.clone();
+        let dur = asset.duration_sec;
+        let c = cols.clamp(2, 4);
+        let r = rows.clamp(2, 4);
+        let (b64, timestamps) = tokio::task::spawn_blocking(move || {
+            extract_storyboard_jpeg_base64(&path, dur, c, r, 240)
+        })
+        .await
+        .map_err(|e| format!("storyboard task failed: {}", e))?
+        .map_err(|e| e.to_string())?;
+
+        Ok(StoryboardSheet {
+            asset_id: asset.id,
+            asset_name: asset.name,
+            duration_sec: dur,
+            cols: c,
+            rows: r,
+            timestamps,
             mime_type: "image/jpeg".to_string(),
             base64_jpeg: b64,
         })

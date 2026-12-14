@@ -79,6 +79,8 @@ struct InspectFrameReply {
     base64_jpeg: Option<String>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    scopes: Option<crate::runtime::FrameScopes>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -557,7 +559,7 @@ async fn inspect_frame_reply_handler(
     Json(reply): Json<InspectFrameReply>,
 ) -> impl IntoResponse {
     let res = match (reply.base64_jpeg, reply.error) {
-        (Some(b64), _) if !b64.is_empty() => Ok(b64),
+        (Some(b64), _) if !b64.is_empty() => Ok((b64, reply.scopes)),
         (_, Some(err)) => Err(err),
         _ => Err("empty frame capture reply".to_string()),
     };

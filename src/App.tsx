@@ -136,9 +136,29 @@ export default function App() {
       await new Promise((r) => setTimeout(r, 0));
       await pool.seekExactForExport(st, req.time_sec);
       comp.renderFrame(st, req.time_sec, pool, { forExport: true });
+      const rgba = comp.readRgbaFrame();
+      let lumaSum = 0;
+      let hiClip = 0;
+      let shCrush = 0;
+      let samples = 0;
+      for (let i = 0; i < rgba.length; i += 16) {
+        const l = (0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2]) / 255;
+        lumaSum += l;
+        if (l > 0.94) hiClip++;
+        if (l < 0.05) shCrush++;
+        samples++;
+      }
+      const scopes =
+        samples > 0
+          ? {
+              avg_luma: lumaSum / samples,
+              hi_clip_pct: (hiClip / samples) * 100,
+              sh_crush_pct: (shCrush / samples) * 100,
+            }
+          : undefined;
       const dataUrl = offscreen.toDataURL("image/jpeg", 0.72);
       const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
-      await replyFrameCapture(req.request_id, b64);
+      await replyFrameCapture(req.request_id, b64, undefined, scopes);
     } catch (err) {
       await replyFrameCapture(
         req.request_id,
