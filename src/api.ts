@@ -48,9 +48,17 @@ export interface AiToolEvent {
   summary: string;
 }
 
+export interface AiUsageStats {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+}
+
 export interface AiChatApiResponse {
   reply: string;
   tool_events: AiToolEvent[];
+  usage?: AiUsageStats;
 }
 
 export async function sendAiChat(req: {

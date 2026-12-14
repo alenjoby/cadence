@@ -118,7 +118,7 @@ export default function App() {
     }
 
     const aspect = st.settings.width / Math.max(1, st.settings.height);
-    const w = Math.max(160, Math.min(req.max_width || 960, st.settings.width));
+    const w = Math.max(160, Math.min(req.max_width || 512, st.settings.width));
     const h = Math.max(90, Math.round(w / aspect));
     try {
       if (!inspectCanvasRef.current) {
@@ -136,7 +136,7 @@ export default function App() {
       await new Promise((r) => setTimeout(r, 0));
       await pool.seekExactForExport(st, req.time_sec);
       comp.renderFrame(st, req.time_sec, pool, { forExport: true });
-      const dataUrl = offscreen.toDataURL("image/jpeg", 0.86);
+      const dataUrl = offscreen.toDataURL("image/jpeg", 0.72);
       const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
       await replyFrameCapture(req.request_id, b64);
     } catch (err) {

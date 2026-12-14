@@ -292,6 +292,24 @@ export const AiChatPanel: React.FC = () => {
               >
                 {msg.content}
               </div>
+
+              {msg.role === "assistant" && msg.usage && msg.usage.total_tokens > 0 && (
+                <div className="px-1 text-[9.5px] font-mono text-[var(--text-muted)] tabular-nums">
+                  {msg.usage.total_tokens >= 1000
+                    ? `${(msg.usage.total_tokens / 1000).toFixed(1)}k`
+                    : msg.usage.total_tokens}{" "}
+                  tok
+                  {msg.usage.cached_tokens > 0 && (
+                    <span className="text-[var(--accent)]">
+                      {" "}
+                      ({msg.usage.cached_tokens >= 1000
+                        ? `${(msg.usage.cached_tokens / 1000).toFixed(1)}k`
+                        : msg.usage.cached_tokens}{" "}
+                      cached)
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           ))
         )}

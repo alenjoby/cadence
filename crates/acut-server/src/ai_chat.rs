@@ -29,22 +29,57 @@ pub struct AiToolEvent {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AiUsageStats {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl AiUsageStats {
+    fn add_counts(&mut self, prompt: u64, completion: u64, cached: u64, total: u64) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(prompt);
+        self.completion_tokens = self.completion_tokens.saturating_add(completion);
+        self.cached_tokens = self.cached_tokens.saturating_add(cached);
+        let eff_total = if total > 0 { total } else { prompt + completion };
+        self.total_tokens = self.total_tokens.saturating_add(eff_total);
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AiChatResponse {
     pub reply: String,
     pub tool_events: Vec<AiToolEvent>,
+    pub usage: AiUsageStats,
 }
 
-fn build_system_prompt(rt: &AppRuntime) -> String {
+const STATIC_SYSTEM_PROMPT: &str = "\
+You are Cadence AI, a fast precision video co-editor inside Cadence Desktop.
+Use the 5 consolidated tools to edit the live timeline with full human parity:
+- inspect(what): summary|clip|catalog|log|frame|silences|scenes|beats (use catalog if you need all creative IDs; frame defaults to 512px)
+- timeline(ops:[...]): batch ops in 1 undoable step: add_media, add_text, add_effect, move, trim, split, delete, duplicate, remove_silences, add_track, track_state(muted/locked), set_playhead, set_zoom, select_clip, project_settings(width/height/fps/background_color/name), undo, redo, undo_ai
+- style(clip_id|edits:[...]): patch transform(x/y -1..1, scale, rotation_deg, flip_h/v, opacity 0..1, blend_mode), color(exposure -2..2; contrast/highlights/shadows/whites/blacks/temperature/tint/vibrance/saturation/clarity/dehaze -1..1; brightness -0.5..0.5; sharpen/vignette/fade 0..1; lut_path; lut_intensity 0..1), filter({id,intensity}), audio({volume 0..2, fade_in_sec, fade_out_sec, muted}), speed(0.1..10, reversed), transition({transition_id,duration_sec}|null), chroma_key, crop_mask, text, effect, keyframe({action:upsert|remove,time_sec,...})
+- mask(action:add|update|remove, clip_id, ...): Lightroom selective masks (radial_gradient, linear_gradient, luminance_range, color_range; 0..1 top-left coords) + invert/enabled/amount + local exposure/contrast/highlights/shadows/whites/blacks/temperature/tint/saturation/vibrance/clarity/dehaze/sharpen
+- media_project(action): import|remove_asset|save|load|new_project|rename
+
+Top FX/Filters (call inspect(what:'catalog') for full 20 filters / 24 transitions / 26 effects):
+- transitions: crossfade, whip_pan_left, whip_pan_right, flash_white, light_leak_sweep, luma_fade, cross_zoom, spin_blur, glitch_displace, burn, cube_spin
+- effects: bloom, halation, anamorphic_flare, orton_glow, light_leaks, camera_shake, letterbox, tilt_shift, radial_blur, motion_blur, grain, vhs, rgb_glitch, color_isolation, duotone
+- filters: builtin:kodak_portra, builtin:cinestill_800t, builtin:teal_orange, builtin:kodak_2383, builtin:bleach_bypass, builtin:moody_matte, builtin:golden_hour, builtin:noir_contrast
+
+Always prefer batching multi-clip or multi-op edits into minimal tool calls and summarize cleanly.";
+
+fn build_dynamic_context(rt: &AppRuntime) -> String {
     let snap = rt.snapshot();
     let st = &snap.state;
     let clip_brief: Vec<String> = st
         .clips
         .iter()
-        .take(30)
+        .take(36)
         .map(|c| {
             format!(
-                "- id={} track={} name='{}' start={:.2}s dur={:.2}s",
+                "- id={} tr={} '{}' {:.2}s+{:.2}s",
                 c.id, c.track_id, c.name, c.start_sec, c.duration_sec
             )
         })
@@ -52,32 +87,27 @@ fn build_system_prompt(rt: &AppRuntime) -> String {
     let asset_brief: Vec<String> = st
         .assets
         .iter()
-        .take(20)
+        .take(24)
         .map(|a| {
             format!(
-                "- id={} name='{}' kind={:?} dur={:.1}s {}x{}",
+                "- id={} '{}' {:?} {:.1}s {}x{}",
                 a.id, a.name, a.kind, a.duration_sec, a.width, a.height
             )
         })
         .collect();
 
     format!(
-        "You are Cadence AI, a fast precision video co-editor embedded directly inside the Cadence desktop editor.\n\
-         You edit the live project directly using tools. Prefer concise, concrete edits and summarize what you changed.\n\
-         When making multiple edits at once, you can call multiple tools or dispatch_batch.\n\
-         Valid creative tools: list_creative_catalog, apply_filter_preset, add_adjustment_mask, update_adjustment_mask, set_clip_color.\n\
-         Key transitions: crossfade, whip_pan_left, whip_pan_right, flash_white, light_leak_sweep, luma_fade, cross_zoom, spin_blur, glitch_displace, burn, cube_spin.\n\
-         Key effects: camera_shake, letterbox, anamorphic_flare, light_leaks, orton_glow, tilt_shift, film_weave, bloom, halation, radial_blur, motion_blur, grain, vhs, rgb_glitch, color_isolation, duotone.\n\
-         Key filters: builtin:kodak_portra, builtin:cinestill_800t, builtin:teal_orange, builtin:kodak_2383, builtin:bleach_bypass, builtin:moody_matte, builtin:golden_hour, builtin:noir_contrast.\n\
-         Current project: '{}' ({}x{} @ {:.0}fps, playhead={:.2}s, total_duration={:.2}s)\n\
-         Assets ({}):\n{}\n\
-         Clips ({}):\n{}",
+        "Project '{}' ({}x{} @ {:.0}fps, playhead={:.2}s, dur={:.2}s{})\nAssets ({}):\n{}\nClips ({}):\n{}",
         st.name,
         st.settings.width,
         st.settings.height,
         st.settings.fps,
         st.playhead_sec,
         st.total_duration_sec(),
+        st.selected_clip_id
+            .as_deref()
+            .map(|id| format!(", sel={}", id))
+            .unwrap_or_default(),
         st.assets.len(),
         if asset_brief.is_empty() {
             "  (none)".to_string()
@@ -93,20 +123,11 @@ fn build_system_prompt(rt: &AppRuntime) -> String {
     )
 }
 
-/// Curated tool schemas safe for OpenAI / Gemini / Anthropic tool calling (avoids recursive JSONSchema quirks).
 fn chat_tool_specs() -> Vec<Value> {
-    let all = mcp_tool_definitions();
-    let Some(arr) = all.as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter(|t| {
-            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            // Exclude raw schemars dispatch_command from strict provider schemas (providers dislike deep $defs)
-            name != "dispatch_command"
-        })
+    mcp_tool_definitions()
+        .as_array()
         .cloned()
-        .collect()
+        .unwrap_or_default()
 }
 
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -117,15 +138,25 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn extract_tool_target(rt: &AppRuntime, args: &Value) -> (Option<f64>, Option<String>) {
-    let clip_id = args
+    let mut clip_id = args
         .get("clip_id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    if clip_id.is_none() {
+        clip_id = args
+            .pointer("/ops/0/clip_id")
+            .or_else(|| args.pointer("/edits/0/clip_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+    }
     let explicit_sec = args
         .get("at_sec")
         .or_else(|| args.get("time_sec"))
         .or_else(|| args.get("start_sec"))
         .or_else(|| args.get("sec"))
+        .or_else(|| args.pointer("/ops/0/at_sec"))
+        .or_else(|| args.pointer("/ops/0/start_sec"))
+        .or_else(|| args.pointer("/ops/0/sec"))
         .and_then(|v| v.as_f64());
 
     let sec = explicit_sec.or_else(|| {
@@ -192,25 +223,8 @@ fn summarize_tool_result(val: &Value) -> (bool, String, String, Option<String>) 
         }
     }
     let joined = text_parts.join("\n");
-    // Strip dense 240-float waveform arrays if get_project_state was called so TPM stays tiny
-    let cleaned = if joined.contains("\"waveform_peaks\"") {
-        if let Ok(mut parsed) = serde_json::from_str::<Value>(&joined) {
-            if let Some(assets) = parsed.pointer_mut("/project/assets").and_then(|v| v.as_array_mut()) {
-                for a in assets {
-                    if let Some(obj) = a.as_object_mut() {
-                        obj.remove("waveform_peaks");
-                    }
-                }
-            }
-            serde_json::to_string(&parsed).unwrap_or(joined)
-        } else {
-            joined
-        }
-    } else {
-        joined
-    };
-    let model_text = truncate_chars(&cleaned, 4500);
-    let ui_summary = truncate_chars(&cleaned, 260);
+    let model_text = truncate_chars(&joined, 3800);
+    let ui_summary = truncate_chars(&joined, 240);
     (!is_err, model_text, ui_summary, image_b64)
 }
 
@@ -257,13 +271,99 @@ fn flatten_image_messages_to_text(messages: &mut [Value]) -> bool {
     let mut changed = false;
     for msg in messages.iter_mut() {
         if msg.get("content").map(|c| c.is_array()).unwrap_or(false) {
-            msg["content"] = json!(
-                "inspect_frame captured a JPEG frame, but this model only accepts text messages. Continue editing using the timeline metadata."
-            );
+            msg["content"] = json!("[inspected viewport frame omitted]");
             changed = true;
         }
     }
     changed
+}
+
+/// Evicts stale base64 images and compacts old tool outputs from earlier rounds
+/// so multi-step edits stay minimal without losing recent context.
+fn compact_openai_history(messages: &mut [Value], keep_tail: usize) {
+    let cutoff = messages.len().saturating_sub(keep_tail);
+    for msg in messages.iter_mut().take(cutoff) {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "tool" {
+            if let Some(txt) = msg.get("content").and_then(|v| v.as_str()) {
+                if txt.chars().count() > 180 {
+                    msg["content"] = json!(truncate_chars(txt, 140));
+                }
+            }
+        } else if msg.get("content").map(|c| c.is_array()).unwrap_or(false) {
+            msg["content"] = json!("[prior viewport frame already inspected]");
+        }
+    }
+}
+
+fn compact_gemini_history(contents: &mut [Value], keep_tail: usize) {
+    let cutoff = contents.len().saturating_sub(keep_tail);
+    for msg in contents.iter_mut().take(cutoff) {
+        let Some(parts) = msg.get_mut("parts").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for p in parts.iter_mut() {
+            if p.get("inlineData").is_some() {
+                *p = json!({ "text": "[prior viewport frame already inspected]" });
+            } else if let Some(out) = p.pointer_mut("/functionResponse/response/output") {
+                if let Some(s) = out.as_str() {
+                    if s.chars().count() > 180 {
+                        *out = json!(truncate_chars(s, 140));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compact_anthropic_history(messages: &mut [Value], keep_tail: usize) {
+    let cutoff = messages.len().saturating_sub(keep_tail);
+    for msg in messages.iter_mut().take(cutoff) {
+        let Some(blocks) = msg.get_mut("content").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for b in blocks.iter_mut() {
+            if b.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
+                if let Some(inner) = b.get_mut("content").and_then(|v| v.as_array_mut()) {
+                    for ib in inner.iter_mut() {
+                        match ib.get("type").and_then(|v| v.as_str()) {
+                            Some("image") => {
+                                *ib = json!({ "type": "text", "text": "[prior frame inspected]" });
+                            }
+                            Some("text") => {
+                                if let Some(s) = ib.get("text").and_then(|v| v.as_str()) {
+                                    if s.chars().count() > 180 {
+                                        ib["text"] = json!(truncate_chars(s, 140));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn bounded_recent_history(msgs: &[ChatMessage], max_turns: usize) -> Vec<ChatMessage> {
+    let start = msgs.len().saturating_sub(max_turns);
+    msgs[start..]
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let is_recent = idx + 2 >= msgs.len().saturating_sub(start);
+            let content = if is_recent || m.content.chars().count() <= 450 {
+                m.content.clone()
+            } else {
+                truncate_chars(&m.content, 400)
+            };
+            ChatMessage {
+                role: m.role.clone(),
+                content,
+            }
+        })
+        .collect()
 }
 
 fn parse_retry_delay_secs(err_msg: &str) -> Option<f64> {
@@ -306,12 +406,12 @@ async fn run_openai_compatible_chat(
         })
         .collect();
 
+    let system_prompt = format!("{}\n\n{}", STATIC_SYSTEM_PROMPT, build_dynamic_context(rt));
     let mut messages: Vec<Value> = vec![json!({
         "role": "system",
-        "content": build_system_prompt(rt)
+        "content": system_prompt
     })];
-    let start_msg = req.messages.len().saturating_sub(8);
-    for m in &req.messages[start_msg..] {
+    for m in bounded_recent_history(&req.messages, 6) {
         messages.push(json!({ "role": m.role, "content": m.content }));
     }
 
@@ -321,8 +421,12 @@ async fn run_openai_compatible_chat(
         .map_err(|e| e.to_string())?;
 
     let mut tool_events = Vec::new();
+    let mut usage = AiUsageStats::default();
 
     for round in 0..8 {
+        if round > 0 {
+            compact_openai_history(&mut messages, 3);
+        }
         rt.emit_ai_progress(
             "thinking",
             if round == 0 {
@@ -335,17 +439,6 @@ async fn run_openai_compatible_chat(
             None,
             None,
         );
-        let mut builder = client
-            .post(&endpoint)
-            .header("Content-Type", "application/json");
-        if !req.api_key.trim().is_empty() {
-            builder = builder.header("Authorization", format!("Bearer {}", req.api_key.trim()));
-        }
-        if req.provider.eq_ignore_ascii_case("openrouter") {
-            builder = builder
-                .header("HTTP-Referer", "https://github.com/alenjoby/cadence")
-                .header("X-Title", "Cadence Video Editor");
-        }
 
         let mut resp_data: Option<Value> = None;
         for attempt in 0..3 {
@@ -407,8 +500,18 @@ async fn run_openai_compatible_chat(
             }
             return Err(format!("API error ({}): {}", status.as_u16(), err_msg));
         }
-        let _ = builder;
         let data = resp_data.ok_or_else(|| "Model API request failed.".to_string())?;
+
+        if let Some(u) = data.get("usage") {
+            let p = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let c = u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cached = u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let tot = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            usage.add_counts(p, c, cached, tot);
+        }
 
         let Some(msg) = data.pointer("/choices/0/message").cloned() else {
             return Err("Model API returned no choices.".into());
@@ -426,7 +529,11 @@ async fn run_openai_compatible_chat(
                 .and_then(|v| v.as_str())
                 .unwrap_or("Done.")
                 .to_string();
-            return Ok(AiChatResponse { reply, tool_events });
+            return Ok(AiChatResponse {
+                reply,
+                tool_events,
+                usage,
+            });
         }
 
         messages.push(msg);
@@ -469,7 +576,7 @@ async fn run_openai_compatible_chat(
         if !pending_images.is_empty() && supports_openai_vision(&req.provider, &base, &req.model) {
             let mut img_content: Vec<Value> = vec![json!({
                 "type": "text",
-                "text": "Captured viewport frame(s) from inspect_frame:"
+                "text": "Captured viewport frame:"
             })];
             for b64 in pending_images {
                 img_content.push(json!({
@@ -484,7 +591,7 @@ async fn run_openai_compatible_chat(
         } else if !pending_images.is_empty() {
             messages.push(json!({
                 "role": "user",
-                "content": "inspect_frame captured the viewport frame, but this text-only model cannot view images. Proceed using the timeline state and tool results."
+                "content": "inspect frame captured, but this model is text-only. Proceed using project state."
             }));
         }
     }
@@ -492,6 +599,7 @@ async fn run_openai_compatible_chat(
     Ok(AiChatResponse {
         reply: "Completed requested edits.".to_string(),
         tool_events,
+        usage,
     })
 }
 
@@ -517,9 +625,8 @@ async fn run_gemini_chat(
         })
         .collect();
 
-    let mut contents: Vec<Value> = req
-        .messages
-        .iter()
+    let mut contents: Vec<Value> = bounded_recent_history(&req.messages, 6)
+        .into_iter()
         .map(|m| {
             let role = if m.role == "assistant" { "model" } else { "user" };
             json!({ "role": role, "parts": [{ "text": m.content }] })
@@ -532,9 +639,13 @@ async fn run_gemini_chat(
         .map_err(|e| e.to_string())?;
 
     let mut tool_events = Vec::new();
-    let system_prompt = build_system_prompt(rt);
+    let mut usage = AiUsageStats::default();
+    let system_prompt = format!("{}\n\n{}", STATIC_SYSTEM_PROMPT, build_dynamic_context(rt));
 
     for round in 0..8 {
+        if round > 0 {
+            compact_gemini_history(&mut contents, 2);
+        }
         rt.emit_ai_progress(
             "thinking",
             if round == 0 {
@@ -574,6 +685,20 @@ async fn run_gemini_chat(
             return Err(format!("Gemini API error ({}): {}", status.as_u16(), err_msg));
         }
 
+        if let Some(u) = data.get("usageMetadata") {
+            let p = u.get("promptTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let c = u
+                .get("candidatesTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let cached = u
+                .get("cachedContentTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let tot = u.get("totalTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            usage.add_counts(p, c, cached, tot);
+        }
+
         let Some(model_content) = data.pointer("/candidates/0/content").cloned() else {
             return Err("Gemini returned no candidate content.".into());
         };
@@ -597,6 +722,7 @@ async fn run_gemini_chat(
             return Ok(AiChatResponse {
                 reply: if reply.is_empty() { "Done.".into() } else { reply },
                 tool_events,
+                usage,
             });
         }
 
@@ -628,9 +754,8 @@ async fn run_gemini_chat(
         }
 
         if !captured_images.is_empty() {
-            // Gemini v1beta only accepts "user" and "model" roles; append vision frames in the same user turn
             response_parts.push(json!({
-                "text": "Captured viewport frame(s) from inspect_frame:"
+                "text": "Captured viewport frame:"
             }));
             for b64 in captured_images {
                 response_parts.push(json!({
@@ -647,6 +772,7 @@ async fn run_gemini_chat(
     Ok(AiChatResponse {
         reply: "Completed requested edits.".to_string(),
         tool_events,
+        usage,
     })
 }
 
@@ -678,7 +804,7 @@ async fn run_anthropic_chat(
     turn_actor: Actor,
 ) -> Result<AiChatResponse, String> {
     let endpoint = "https://api.anthropic.com/v1/messages";
-    let tools: Vec<Value> = chat_tool_specs()
+    let mut tools: Vec<Value> = chat_tool_specs()
         .into_iter()
         .map(|t| {
             json!({
@@ -688,10 +814,12 @@ async fn run_anthropic_chat(
             })
         })
         .collect();
+    if let Some(last) = tools.last_mut() {
+        last["cache_control"] = json!({ "type": "ephemeral" });
+    }
 
-    let mut messages: Vec<Value> = req
-        .messages
-        .iter()
+    let mut messages: Vec<Value> = bounded_recent_history(&req.messages, 6)
+        .into_iter()
         .map(|m| json!({ "role": m.role, "content": m.content }))
         .collect();
 
@@ -701,9 +829,24 @@ async fn run_anthropic_chat(
         .map_err(|e| e.to_string())?;
 
     let mut tool_events = Vec::new();
-    let system_prompt = build_system_prompt(rt);
+    let mut usage = AiUsageStats::default();
+    let dynamic_ctx = build_dynamic_context(rt);
+    let system_blocks = json!([
+        {
+            "type": "text",
+            "text": STATIC_SYSTEM_PROMPT,
+            "cache_control": { "type": "ephemeral" }
+        },
+        {
+            "type": "text",
+            "text": dynamic_ctx
+        }
+    ]);
 
     for round in 0..8 {
+        if round > 0 {
+            compact_anthropic_history(&mut messages, 2);
+        }
         rt.emit_ai_progress(
             "thinking",
             if round == 0 {
@@ -719,7 +862,7 @@ async fn run_anthropic_chat(
         let body = json!({
             "model": req.model.trim(),
             "max_tokens": 2048,
-            "system": system_prompt,
+            "system": system_blocks,
             "tools": tools,
             "messages": messages
         });
@@ -749,6 +892,16 @@ async fn run_anthropic_chat(
             return Err(format!("Anthropic API error ({}): {}", status.as_u16(), err_msg));
         }
 
+        if let Some(u) = data.get("usage") {
+            let p = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let c = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cached = u
+                .get("cache_read_input_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            usage.add_counts(p, c, cached, p + c);
+        }
+
         let content_blocks = data
             .get("content")
             .and_then(|v| v.as_array())
@@ -770,6 +923,7 @@ async fn run_anthropic_chat(
             return Ok(AiChatResponse {
                 reply: if reply.is_empty() { "Done.".into() } else { reply },
                 tool_events,
+                usage,
             });
         }
 
@@ -814,6 +968,7 @@ async fn run_anthropic_chat(
     Ok(AiChatResponse {
         reply: "Completed requested edits.".to_string(),
         tool_events,
+        usage,
     })
 }
 
@@ -824,10 +979,35 @@ mod tests {
     #[test]
     fn truncate_chars_handles_multibyte_utf8_safely() {
         let mut s = "a".repeat(279);
-        s.push('\u{1F3AC}'); // 4-byte character crossing byte 280
+        s.push('\u{1F3AC}');
         s.push_str(" extra text");
         let truncated = truncate_chars(&s, 280);
         assert!(truncated.ends_with("..."));
         assert_eq!(truncated.chars().count(), 283);
+    }
+
+    #[test]
+    fn compact_history_evicts_images_and_trims_old_outputs() {
+        let long_out = "x".repeat(300);
+        let mut msgs = vec![
+            json!({ "role": "tool", "tool_call_id": "1", "content": long_out }),
+            json!({ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,abc" } }] }),
+            json!({ "role": "assistant", "content": "working" }),
+            json!({ "role": "tool", "tool_call_id": "2", "content": "recent output" }),
+        ];
+        compact_openai_history(&mut msgs, 2);
+        assert!(msgs[0]["content"].as_str().unwrap().len() < 150);
+        assert!(msgs[1]["content"].is_string());
+        assert_eq!(msgs[3]["content"], "recent output");
+    }
+
+    #[test]
+    fn chat_tool_specs_only_exposes_five_consolidated_tools() {
+        let specs = chat_tool_specs();
+        let names: Vec<&str> = specs
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|s| s.as_str()))
+            .collect();
+        assert_eq!(names, vec!["inspect", "timeline", "style", "mask", "media_project"]);
     }
 }

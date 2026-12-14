@@ -13,6 +13,7 @@ import {
   sendAiChat,
   type AiProgressEvent,
   type AiToolEvent,
+  type AiUsageStats,
 } from "../api";
 import { playheadClock } from "../engine/playheadClock";
 import type { AiConnectionInfo, Clip, MediaAsset, StateEnvelope } from "../types";
@@ -34,6 +35,7 @@ export interface UiChatMessage {
   role: "user" | "assistant";
   content: string;
   toolEvents?: AiToolEvent[];
+  usage?: AiUsageStats;
   error?: boolean;
 }
 
@@ -247,6 +249,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         role: "assistant",
         content: resp.reply,
         toolEvents: resp.tool_events,
+        usage: resp.usage,
       };
       set((s) => ({
         chatMessages: [...s.chatMessages, assistantMsg],
