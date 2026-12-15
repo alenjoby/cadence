@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
-import { replyFrameCapture, subscribeLiveState, type CaptureFrameRequestEvent } from "./api";
+import {
+  replyFrameCapture,
+  replyRemoteExport,
+  subscribeLiveState,
+  type CaptureFrameRequestEvent,
+  type ExportProjectRequestEvent,
+} from "./api";
+import { runUnifiedExport } from "./engine/exporter";
 import { AiConnectModal } from "./components/AiConnectModal";
 import { CanvasTimeline } from "./components/CanvasTimeline";
 import { ExportModal } from "./components/ExportModal";
@@ -172,7 +179,43 @@ export default function App() {
     }
   }, []);
 
-  // Hydrate initial state and subscribe to real-time Human/AI updates + AI vision requests
+  const handleRemoteExportRequest = useCallback(async (req: ExportProjectRequestEvent) => {
+    const store = useStudioStore.getState();
+    const st = store.envelope?.state;
+    const pool = mediaPoolRef.current;
+    if (!st || !pool) {
+      await replyRemoteExport(req.request_id, null, "studio not initialized");
+      return;
+    }
+    store.notify(`AI rendering MP4 (${req.width}x${req.height})...`, "neutral");
+    const controller = new AbortController();
+    try {
+      const done = await runUnifiedExport(
+        st,
+        pool,
+        {
+          outputPath: req.output_path,
+          width: req.width,
+          height: req.height,
+          fps: req.fps,
+          crf: req.crf,
+        },
+        controller.signal,
+        () => {},
+      );
+      await replyRemoteExport(req.request_id, done);
+      useStudioStore.getState().notify(
+        `Exported MP4 via ${done.encoder || "H.264"} (${(done.size_bytes / (1024 * 1024)).toFixed(1)} MB)`,
+        "success",
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await replyRemoteExport(req.request_id, null, msg);
+      useStudioStore.getState().notify(`Export failed: ${msg}`, "error");
+    }
+  }, []);
+
+  // Hydrate initial state and subscribe to real-time Human/AI updates + AI vision/export requests
   useEffect(() => {
     hydrate();
     const unsub = subscribeLiveState(
@@ -190,9 +233,17 @@ export default function App() {
       },
       handleCaptureFrameRequest,
       setLiveAiProgress,
+      handleRemoteExportRequest,
     );
     return unsub;
-  }, [hydrate, setEnvelope, setLocalPlayhead, handleCaptureFrameRequest, setLiveAiProgress]);
+  }, [
+    hydrate,
+    setEnvelope,
+    setLocalPlayhead,
+    handleCaptureFrameRequest,
+    setLiveAiProgress,
+    handleRemoteExportRequest,
+  ]);
 
   // Sync decoders & coalesce preview render via rAF so rapid AI edits never freeze the cursor
   useEffect(() => {

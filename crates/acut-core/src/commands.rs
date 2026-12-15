@@ -47,6 +47,10 @@ pub enum Command {
         asset_id: String,
         waveform_peaks: Vec<f32>,
     },
+    UpdateAssetBeats {
+        asset_id: String,
+        beat_times: Vec<f64>,
+    },
     AddTrack {
         name: String,
         kind: TrackKind,
@@ -74,6 +78,14 @@ pub enum Command {
         start_sec: f64,
         duration_sec: f64,
         #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default)]
+        template_id: Option<String>,
+        #[serde(default)]
+        accent_color: Option<String>,
+        #[serde(default)]
+        letter_spacing: Option<f64>,
+        #[serde(default)]
         font_size: Option<f64>,
         #[serde(default)]
         color: Option<String>,
@@ -81,6 +93,13 @@ pub enum Command {
         bg_color: Option<String>,
         #[serde(default)]
         animation: Option<String>,
+    },
+    AddAdjustmentClip {
+        track_id: String,
+        start_sec: f64,
+        duration_sec: f64,
+        #[serde(default)]
+        name: Option<String>,
     },
     AddEffectClip {
         track_id: String,
@@ -122,6 +141,14 @@ pub enum Command {
         speed: f64,
         #[serde(default)]
         reversed: Option<bool>,
+        #[serde(default)]
+        keep_duration: Option<bool>,
+    },
+    SetClipSpeedRamp {
+        clip_id: String,
+        points: Vec<SpeedPoint>,
+        #[serde(default)]
+        keep_duration: Option<bool>,
     },
     SetClipAudio {
         clip_id: String,
@@ -131,6 +158,14 @@ pub enum Command {
         fade_in_sec: Option<f64>,
         #[serde(default)]
         fade_out_sec: Option<f64>,
+        #[serde(default)]
+        eq_low_db: Option<f64>,
+        #[serde(default)]
+        eq_mid_db: Option<f64>,
+        #[serde(default)]
+        eq_high_db: Option<f64>,
+        #[serde(default)]
+        duck_regions: Option<Vec<DuckRegion>>,
     },
     SetClipTransform {
         clip_id: String,
@@ -196,6 +231,14 @@ pub enum Command {
         #[serde(default)]
         content: Option<String>,
         #[serde(default)]
+        subtitle: Option<Option<String>>,
+        #[serde(default)]
+        template_id: Option<Option<String>>,
+        #[serde(default)]
+        accent_color: Option<Option<String>>,
+        #[serde(default)]
+        letter_spacing: Option<Option<f64>>,
+        #[serde(default)]
         font_family: Option<String>,
         #[serde(default)]
         font_size: Option<f64>,
@@ -248,11 +291,13 @@ impl Command {
             Command::UpdateAssetProxy { .. } => "update_asset_proxy",
             Command::UpdateAssetThumbnail { .. } => "update_asset_thumbnail",
             Command::UpdateAssetWaveform { .. } => "update_asset_waveform",
+            Command::UpdateAssetBeats { .. } => "update_asset_beats",
             Command::AddTrack { .. } => "add_track",
             Command::ToggleTrackMute { .. } => "toggle_track_mute",
             Command::ToggleTrackLock { .. } => "toggle_track_lock",
             Command::AddMediaClip { .. } => "add_media_clip",
             Command::AddTextClip { .. } => "add_text_clip",
+            Command::AddAdjustmentClip { .. } => "add_adjustment_clip",
             Command::AddEffectClip { .. } => "add_effect_clip",
             Command::MoveClip { .. } => "move_clip",
             Command::TrimClipStart { .. } => "trim_clip_start",
@@ -261,6 +306,7 @@ impl Command {
             Command::DeleteClip { .. } => "delete_clip",
             Command::DuplicateClip { .. } => "duplicate_clip",
             Command::SetClipSpeed { .. } => "set_clip_speed",
+            Command::SetClipSpeedRamp { .. } => "set_clip_speed_ramp",
             Command::SetClipAudio { .. } => "set_clip_audio",
             Command::SetClipTransform { .. } => "set_clip_transform",
             Command::SetClipColor { .. } => "set_clip_color",
@@ -293,6 +339,7 @@ impl Command {
                 | Command::UpdateAssetProxy { .. }
                 | Command::UpdateAssetThumbnail { .. }
                 | Command::UpdateAssetWaveform { .. }
+                | Command::UpdateAssetBeats { .. }
         )
     }
 }

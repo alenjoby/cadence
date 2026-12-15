@@ -24,6 +24,7 @@ pnpm-debug.log*
 .env.local
 
 # User test projects & temporary media
+demo_assets/
 *.cadence
 *.mp4
 *.mov

@@ -246,6 +246,18 @@ uniform float uLutIntensity;
 uniform int uHasHsl;
 uniform vec3 uHsl[8]; // (hue, sat, lum) for Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta
 
+// DaVinci 3-Way Color Wheels & 5-Point Luma Spline Curve
+uniform int uHasWheels;
+uniform vec3 uLift;
+uniform vec3 uGamma;
+uniform vec3 uGain;
+uniform int uHasCurve;
+uniform float uCurve[5];
+
+// FBO source orientation + Keyframe Transform Motion Blur
+uniform int uSourceIsFbo;
+uniform vec3 uMotionBlur; // (velX, velY, velScale)
+
 // Chroma Key
 uniform int uChromaEnabled;
 uniform vec3 uChromaColor;
@@ -374,6 +386,26 @@ vec3 applyHslMixer(vec3 rgb) {
   return hslToRgb(hsl);
 }
 
+float evalLumaCurve(float x) {
+  float cx = clamp(x, 0.0, 1.0) * 4.0;
+  int seg = min(3, int(floor(cx)));
+  float t = cx - float(seg);
+  float p0 = uCurve[max(0, seg - 1)];
+  float p1 = uCurve[seg];
+  float p2 = uCurve[min(4, seg + 1)];
+  float p3 = uCurve[min(4, seg + 2)];
+  float t2 = t * t;
+  float t3 = t2 * t;
+  // Catmull-Rom cubic spline clamped to prevent ringing
+  float y = 0.5 * (
+    (2.0 * p1) +
+    (-p0 + p2) * t +
+    (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+    (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+  );
+  return clamp(y, 0.0, 1.0);
+}
+
 vec3 applyBlend(vec3 bg, vec3 fg, int mode) {
   if (mode == 1) return 1.0 - (1.0 - bg) * (1.0 - fg); // screen
   if (mode == 2) return bg * fg;                        // multiply
@@ -418,9 +450,23 @@ void main() {
     return;
   }
 
-  // Flip Y when sampling HTML video/canvas textures uploaded right-side-up
-  vec2 sampleUv = vec2(srcUv.x, 1.0 - srcUv.y);
+  // Flip Y when sampling HTML video/canvas textures uploaded right-side-up (skip for FBO Adjustment Layers)
+  vec2 sampleUv = uSourceIsFbo == 1 ? srcUv : vec2(srcUv.x, 1.0 - srcUv.y);
   vec4 tex = texture(uSource, sampleUv);
+  if (dot(abs(uMotionBlur), vec3(1.0)) > 0.0008) {
+    vec4 acc = vec4(0.0);
+    vec2 radial = sampleUv - 0.5;
+    for (int i = -3; i <= 3; i++) {
+      float sh = float(i) / 6.0;
+      vec2 mUv = clamp(
+        sampleUv + vec2(-uMotionBlur.x, uMotionBlur.y) * sh - radial * uMotionBlur.z * sh,
+        0.001,
+        0.999
+      );
+      acc += texture(uSource, mUv);
+    }
+    tex = acc / 7.0;
+  }
   vec3 col = tex.rgb;
   float alpha = tex.a;
 
@@ -486,6 +532,23 @@ void main() {
     col = col * (1.0 - 0.14 * f) + vec3(0.11 * f);
   }
   col = clamp(col, 0.0, 1.0);
+
+  // DaVinci 3-Way Color Wheels (Lift / Gamma / Gain)
+  if (uHasWheels == 1) {
+    col = col * max(vec3(0.05), vec3(1.0) + uGain);
+    col = col + uLift * (vec3(1.0) - clamp(col, 0.0, 1.0)) * 0.65;
+    col = pow(max(col, vec3(0.0)), vec3(1.0) / max(vec3(0.18), vec3(1.0) + uGamma));
+  }
+
+  // 5-Point Luma Spline Tone Curve (chroma-preserving)
+  if (uHasCurve == 1) {
+    vec3 clamped = clamp(col, 0.0, 1.0);
+    float oldL = dot(clamped, vec3(0.2126, 0.7152, 0.0722));
+    float newL = evalLumaCurve(oldL);
+    vec3 ratioScaled = clamped * (newL / max(0.004, oldL));
+    vec3 offsetScaled = clamped + vec3(newL - oldL);
+    col = clamp(mix(offsetScaled, ratioScaled, smoothstep(0.0, 0.08, oldL)), 0.0, 1.0);
+  }
 
   // 8-Channel Lightroom HSL Color Mixer
   if (uHasHsl == 1) {
@@ -1464,7 +1527,7 @@ export class WebGLCompositor {
 
       const activeTrans = resolveClipTransitionAtTime(state, clip, timeSec);
       if (!activeTrans) {
-        this.drawLayerPass(readBuf.tex, writeBuf.fbo, this.sourceTex, srcW, srcH, tr, clip, lut);
+        this.drawLayerPass(readBuf.tex, writeBuf.fbo, this.sourceTex, srcW, srcH, tr, clip, lut, false, localSec);
         swap();
         if (clip.adjustment_masks && clip.adjustment_masks.length > 0) {
           for (const mask of clip.adjustment_masks) {
@@ -1487,6 +1550,8 @@ export class WebGLCompositor {
         tr,
         clip,
         lut,
+        false,
+        localSec,
       );
       let fromBuf = this.transFromBuf;
       if (clip.adjustment_masks && clip.adjustment_masks.length > 0) {
@@ -1531,6 +1596,8 @@ export class WebGLCompositor {
               toTr,
               toClip,
               toLut,
+              false,
+              toLocal,
             );
             let toBuf = this.transToBuf;
             if (toClip.adjustment_masks && toClip.adjustment_masks.length > 0) {
@@ -1558,6 +1625,53 @@ export class WebGLCompositor {
         activeTrans.progress,
       );
       swap();
+    }
+
+    // 1.5 Adjustment Layers (apply full Color Grade, LUT, HSL, Wheels, Tone Curve, and Lightroom Masks over the entire composite below)
+    const activeAdjustments = state.clips
+      .filter((clip) => {
+        if (clip.kind.type !== "adjustment") return false;
+        if (timeSec < clip.start_sec || timeSec > clip.start_sec + clip.duration_sec) return false;
+        const tr = trackById.get(clip.track_id);
+        return !tr || tr.visible;
+      })
+      .sort((a, b) => (trackIndex.get(a.track_id) ?? 0) - (trackIndex.get(b.track_id) ?? 0));
+
+    for (const adj of activeAdjustments) {
+      const localSec = Math.max(0, timeSec - adj.start_sec);
+      const evalTr = evaluateClipTransform(adj, localSec);
+      const adjTr: EvaluatedTransform = {
+        x: 0,
+        y: 0,
+        scale: 1,
+        rotation_deg: 0,
+        flip_h: false,
+        flip_v: false,
+        opacity: evalTr.opacity,
+        blend_mode: evalTr.blend_mode || "normal",
+      };
+      const adjLut = this.resolveLut(adj.color?.lut_path);
+      this.drawLayerPass(
+        readBuf.tex,
+        writeBuf.fbo,
+        readBuf.tex,
+        this.width,
+        this.height,
+        adjTr,
+        adj,
+        adjLut,
+        true,
+        localSec,
+      );
+      swap();
+      if (adj.adjustment_masks && adj.adjustment_masks.length > 0) {
+        for (const mask of adj.adjustment_masks) {
+          if (!mask.enabled) continue;
+          const showRed = showMaskOverlay && activeMaskId === mask.id;
+          this.drawAdjustmentMaskPass(readBuf.tex, writeBuf.fbo, mask, showRed);
+          swap();
+        }
+      }
     }
 
     // 2. Effect clips (GPU post-process shaders applied over the composite)
@@ -1688,9 +1802,12 @@ export class WebGLCompositor {
           const tk = c.kind;
           const anim = tk.animation || "none";
           const local = Math.max(0, timeSec - c.start_sec);
-          const animBucket = anim === "none" ? 0 : Math.round(local * 60);
+          const animBucket =
+            anim === "none" && (!tk.template_id || tk.template_id === "none")
+              ? 0
+              : Math.round(local * 60);
           const tr = evaluateClipTransform(c, local);
-          return `${c.id}:${tk.content}:${tk.font_family}:${tk.font_size}:${tk.color}:${tk.bg_color}:${tk.stroke_color}:${tk.stroke_width}:${anim}:${animBucket}:${tr.x.toFixed(3)},${tr.y.toFixed(3)},${tr.scale.toFixed(3)},${tr.rotation_deg.toFixed(2)},${tr.opacity.toFixed(3)}`;
+          return `${c.id}:${tk.content}:${tk.subtitle || ""}:${tk.template_id || ""}:${tk.accent_color || ""}:${tk.letter_spacing ?? ""}:${tk.font_family}:${tk.font_size}:${tk.color}:${tk.bg_color}:${tk.stroke_color}:${tk.stroke_width}:${anim}:${animBucket}:${tr.x.toFixed(3)},${tr.y.toFixed(3)},${tr.scale.toFixed(3)},${tr.rotation_deg.toFixed(2)},${tr.opacity.toFixed(3)}`;
         })
         .join("|")
     );
@@ -1705,6 +1822,8 @@ export class WebGLCompositor {
     tr: EvaluatedTransform,
     clip: Clip,
     lut: CachedLutTexture | null,
+    sourceIsFbo = false,
+    localSec = 0,
   ) {
     const gl = this.gl;
     const p = this.layerProg;
@@ -1732,6 +1851,21 @@ export class WebGLCompositor {
     gl.uniform2f(this.u(p, "uFlip"), tr.flip_h ? -1 : 1, tr.flip_v ? -1 : 1);
     gl.uniform1f(this.u(p, "uOpacity"), tr.opacity);
     gl.uniform1i(this.u(p, "uBlendMode"), blendModeToInt(tr.blend_mode));
+    gl.uniform1i(this.u(p, "uSourceIsFbo"), sourceIsFbo ? 1 : 0);
+
+    const mbAmt = clip.transform?.motion_blur ?? 0;
+    if (!sourceIsFbo && mbAmt > 0.01 && clip.keyframes && clip.keyframes.length >= 2) {
+      const dt = 1 / 60;
+      const prevTr = evaluateClipTransform(clip, Math.max(0, localSec - dt));
+      const nextTr = evaluateClipTransform(clip, Math.min(clip.duration_sec, localSec + dt));
+      const shutter = mbAmt * 1.4;
+      const vx = (nextTr.x - prevTr.x) * 0.5 * shutter;
+      const vy = (nextTr.y - prevTr.y) * 0.5 * shutter;
+      const vs = ((nextTr.scale - prevTr.scale) / Math.max(0.2, tr.scale)) * 0.8 * shutter;
+      gl.uniform3f(this.u(p, "uMotionBlur"), vx, vy, vs);
+    } else {
+      gl.uniform3f(this.u(p, "uMotionBlur"), 0, 0, 0);
+    }
 
     const c = clip.color;
     gl.uniform1f(this.u(p, "uExposure"), c?.exposure ?? 0);
@@ -1774,6 +1908,31 @@ export class WebGLCompositor {
     gl.uniform1i(this.u(p, "uHasHsl"), hasHsl);
     if (hasHsl) {
       gl.uniform3fv(this.u(p, "uHsl[0]"), hslVec);
+    }
+
+    const lift = c?.lift ?? [0, 0, 0];
+    const gamma = c?.gamma ?? [0, 0, 0];
+    const gain = c?.gain ?? [0, 0, 0];
+    const hasWheels =
+      Math.abs(lift[0]) + Math.abs(lift[1]) + Math.abs(lift[2]) +
+        Math.abs(gamma[0]) + Math.abs(gamma[1]) + Math.abs(gamma[2]) +
+        Math.abs(gain[0]) + Math.abs(gain[1]) + Math.abs(gain[2]) >
+      1e-4
+        ? 1
+        : 0;
+    gl.uniform1i(this.u(p, "uHasWheels"), hasWheels);
+    if (hasWheels) {
+      gl.uniform3f(this.u(p, "uLift"), lift[0], lift[1], lift[2]);
+      gl.uniform3f(this.u(p, "uGamma"), gamma[0], gamma[1], gamma[2]);
+      gl.uniform3f(this.u(p, "uGain"), gain[0], gain[1], gain[2]);
+    }
+
+    const curve = c?.luma_curve ?? [0, 0.25, 0.5, 0.75, 1];
+    const defCurve = [0, 0.25, 0.5, 0.75, 1];
+    const hasCurve = curve.some((v, idx) => Math.abs(v - defCurve[idx]) > 1e-3) ? 1 : 0;
+    gl.uniform1i(this.u(p, "uHasCurve"), hasCurve);
+    if (hasCurve) {
+      gl.uniform1fv(this.u(p, "uCurve[0]"), new Float32Array(curve));
     }
 
     const ck = clip.chroma_key;
@@ -1984,16 +2143,240 @@ export class WebGLCompositor {
       const lines = content.split("\n");
       const lineHeight = fontSizePx * 1.24;
       const totalH = lines.length * lineHeight;
+      const customSpacing = tk.letter_spacing != null ? tk.letter_spacing * scaleRatio : null;
       const trackingExtra =
-        anim === "cinematic_tracking"
-          ? Math.min(1, local / Math.max(0.4, clip.duration_sec * 0.8)) * fontSizePx * 0.24
-          : anim === "editorial_fade"
-            ? fontSizePx * 0.16
-            : 0;
+        customSpacing !== null
+          ? customSpacing
+          : anim === "cinematic_tracking"
+            ? Math.min(1, local / Math.max(0.4, clip.duration_sec * 0.8)) * fontSizePx * 0.24
+            : anim === "editorial_fade"
+              ? fontSizePx * 0.16
+              : 0;
       const maxW = Math.max(
         ...lines.map((l) => ctx.measureText(l).width + Math.max(0, l.length - 1) * trackingExtra),
         40,
       );
+
+      const subtitle = (tk.subtitle || "").trim();
+      const templateId = (tk.template_id || "none").toLowerCase();
+      const accentColor = tk.accent_color || "#F5C77A";
+      const subFontSize = Math.max(11, fontSizePx * 0.36);
+      const subGap = subtitle ? fontSizePx * 0.36 : 0;
+      const introProg = 1 - Math.pow(1 - Math.min(1, local / 0.48), 3);
+
+      // Multi-Line Kinetic Title Templates
+      if (templateId !== "none") {
+        const drawTrackedLine = (
+          str: string,
+          yPos: number,
+          sizePx: number,
+          weight: number,
+          trackPx: number,
+          fillCol: string,
+          alignLeftX?: number,
+        ) => {
+          ctx.save();
+          ctx.font = `${weight} ${sizePx}px "${tk.font_family || "Inter"}", system-ui, sans-serif`;
+          ctx.fillStyle = fillCol;
+          ctx.shadowColor = "rgba(0,0,0,0.55)";
+          ctx.shadowBlur = 12 * scaleRatio;
+          ctx.shadowOffsetY = 2 * scaleRatio;
+          const chs = Array.from(str);
+          const ws = chs.map((ch) => ctx.measureText(ch).width);
+          const lineW = ws.reduce((a, b) => a + b, 0) + Math.max(0, chs.length - 1) * trackPx;
+          let curX = alignLeftX !== undefined ? alignLeftX : -lineW / 2;
+          chs.forEach((ch, ci) => {
+            ctx.fillText(ch, curX + ws[ci] / 2, yPos);
+            curX += ws[ci] + trackPx;
+          });
+          ctx.restore();
+          return lineW;
+        };
+
+        if (templateId === "cinema_lower_third") {
+          const blockW = Math.max(maxW, subtitle.length * subFontSize * 0.78) + fontSizePx * 0.9;
+          const blockH = totalH + (subtitle ? subFontSize + subGap : 0) + fontSizePx * 0.25;
+          const leftX = -blockW / 2;
+          // Animated vertical accent bar
+          ctx.save();
+          ctx.fillStyle = accentColor;
+          ctx.shadowColor = accentColor;
+          ctx.shadowBlur = 10 * scaleRatio;
+          const barH = blockH * introProg;
+          ctx.fillRect(leftX, -barH / 2, Math.max(3, 4.5 * scaleRatio), barH);
+          ctx.restore();
+
+          const textLeft = leftX + fontSizePx * 0.36;
+          const mainY = subtitle ? -subFontSize * 0.55 : 0;
+          lines.forEach((line, idx) => {
+            drawTrackedLine(
+              line,
+              mainY - ((lines.length - 1) * lineHeight) / 2 + idx * lineHeight,
+              fontSizePx,
+              700,
+              trackingExtra,
+              tk.color || "#FFFFFF",
+              textLeft,
+            );
+          });
+          if (subtitle) {
+            ctx.save();
+            ctx.globalAlpha *= Math.min(1, Math.max(0, (local - 0.12) / 0.35));
+            drawTrackedLine(
+              subtitle.toUpperCase(),
+              mainY + fontSizePx * 0.56 + subFontSize * 0.35,
+              subFontSize,
+              500,
+              subFontSize * 0.26,
+              accentColor,
+              textLeft,
+            );
+            ctx.restore();
+          }
+          ctx.restore();
+          continue;
+        }
+
+        if (templateId === "editorial_split") {
+          const topY = subtitle ? -fontSizePx * 0.42 : 0;
+          lines.forEach((line, idx) => {
+            drawTrackedLine(
+              line,
+              topY + idx * lineHeight,
+              fontSizePx,
+              600,
+              trackingExtra || fontSizePx * 0.14,
+              tk.color || "#FFFFFF",
+            );
+          });
+          const ruleW = Math.max(maxW * 0.72, 120 * scaleRatio) * introProg;
+          ctx.save();
+          ctx.fillStyle = accentColor;
+          ctx.fillRect(-ruleW / 2, topY + fontSizePx * 0.56, ruleW, Math.max(1.5, 2 * scaleRatio));
+          ctx.restore();
+          if (subtitle) {
+            ctx.save();
+            ctx.globalAlpha *= Math.min(1, Math.max(0, (local - 0.14) / 0.38));
+            drawTrackedLine(
+              subtitle.toUpperCase(),
+              topY + fontSizePx * 0.56 + subFontSize * 1.15,
+              subFontSize,
+              400,
+              subFontSize * 0.32,
+              "rgba(244,240,234,0.88)",
+            );
+            ctx.restore();
+          }
+          ctx.restore();
+          continue;
+        }
+
+        if (templateId === "minimal_chapter") {
+          if (subtitle) {
+            drawTrackedLine(
+              subtitle.toUpperCase(),
+              -fontSizePx * 0.72,
+              subFontSize * 0.92,
+              600,
+              subFontSize * 0.36,
+              accentColor,
+            );
+          }
+          lines.forEach((line, idx) => {
+            drawTrackedLine(
+              line,
+              idx * lineHeight + (subtitle ? fontSizePx * 0.1 : 0),
+              fontSizePx,
+              300,
+              trackingExtra || fontSizePx * 0.18,
+              tk.color || "#FFFFFF",
+            );
+          });
+          ctx.restore();
+          continue;
+        }
+
+        if (templateId === "glass_badge") {
+          const subW = subtitle ? subtitle.length * subFontSize * 0.82 : 0;
+          const innerW = Math.max(maxW, subW) + fontSizePx * 1.3;
+          const innerH = totalH + (subtitle ? subFontSize * 1.65 : 0) + fontSizePx * 0.62;
+          const r = Math.min(20 * scaleRatio, innerH * 0.42);
+          ctx.save();
+          ctx.fillStyle = tk.bg_color || "rgba(10, 13, 20, 0.76)";
+          ctx.strokeStyle = accentColor;
+          ctx.lineWidth = Math.max(1, 1.5 * scaleRatio);
+          ctx.beginPath();
+          ctx.roundRect(-innerW / 2, -innerH / 2, innerW, innerH, r);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+
+          const mainY = subtitle ? -subFontSize * 0.48 : 0;
+          drawTrackedLine(
+            lines[0] || "",
+            mainY,
+            fontSizePx * 0.86,
+            600,
+            trackingExtra || fontSizePx * 0.08,
+            tk.color || "#FFFFFF",
+          );
+          if (subtitle) {
+            drawTrackedLine(
+              subtitle.toUpperCase(),
+              mainY + fontSizePx * 0.56 + subFontSize * 0.25,
+              subFontSize * 0.9,
+              500,
+              subFontSize * 0.22,
+              accentColor,
+            );
+          }
+          ctx.restore();
+          continue;
+        }
+
+        if (templateId === "accent_bracket") {
+          const subW = subtitle ? subtitle.length * subFontSize * 0.85 : 0;
+          const boxW = (Math.max(maxW, subW) + fontSizePx * 1.1) * (0.88 + 0.12 * introProg);
+          const boxH = totalH + (subtitle ? subFontSize * 1.6 : 0) + fontSizePx * 0.65;
+          const arm = Math.max(12, fontSizePx * 0.34);
+          ctx.save();
+          ctx.strokeStyle = accentColor;
+          ctx.lineWidth = Math.max(1.5, 2.2 * scaleRatio);
+          const x0 = -boxW / 2;
+          const x1 = boxW / 2;
+          const y0 = -boxH / 2;
+          const y1 = boxH / 2;
+          ctx.beginPath();
+          ctx.moveTo(x0, y0 + arm); ctx.lineTo(x0, y0); ctx.lineTo(x0 + arm, y0);
+          ctx.moveTo(x1 - arm, y0); ctx.lineTo(x1, y0); ctx.lineTo(x1, y0 + arm);
+          ctx.moveTo(x0, y1 - arm); ctx.lineTo(x0, y1); ctx.lineTo(x0 + arm, y1);
+          ctx.moveTo(x1 - arm, y1); ctx.lineTo(x1, y1); ctx.lineTo(x1, y1 - arm);
+          ctx.stroke();
+          ctx.restore();
+
+          const mainY = subtitle ? -subFontSize * 0.45 : 0;
+          drawTrackedLine(
+            lines[0] || "",
+            mainY,
+            fontSizePx * 0.92,
+            600,
+            trackingExtra || fontSizePx * 0.14,
+            tk.color || "#FFFFFF",
+          );
+          if (subtitle) {
+            drawTrackedLine(
+              subtitle.toUpperCase(),
+              mainY + fontSizePx * 0.56 + subFontSize * 0.3,
+              subFontSize * 0.92,
+              400,
+              subFontSize * 0.28,
+              accentColor,
+            );
+          }
+          ctx.restore();
+          continue;
+        }
+      }
 
       if (tk.bg_color) {
         const padX = fontSizePx * 0.42;
@@ -2025,7 +2408,12 @@ export class WebGLCompositor {
         ctx.restore();
       };
 
-      if (anim === "wave" || anim === "cinematic_tracking" || anim === "editorial_fade") {
+      if (
+        anim === "wave" ||
+        anim === "cinematic_tracking" ||
+        anim === "editorial_fade" ||
+        Math.abs(trackingExtra) > 0.2
+      ) {
         lines.forEach((line, idx) => {
           const ly = -totalH / 2 + lineHeight * (idx + 0.5);
           const chars = Array.from(line);
@@ -2099,6 +2487,16 @@ export class WebGLCompositor {
           const ly = -totalH / 2 + lineHeight * (idx + 0.5);
           drawStyledGlyph(line, 0, ly, tk.color || "#FFFFFF");
         });
+      }
+
+      if (subtitle) {
+        ctx.save();
+        ctx.font = `500 ${subFontSize}px "${tk.font_family || "Inter"}", system-ui, sans-serif`;
+        ctx.fillStyle = accentColor;
+        ctx.shadowColor = "rgba(0,0,0,0.5)";
+        ctx.shadowBlur = 10 * scaleRatio;
+        ctx.fillText(subtitle.toUpperCase(), 0, totalH / 2 + subGap + subFontSize * 0.3);
+        ctx.restore();
       }
 
       ctx.restore();

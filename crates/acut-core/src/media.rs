@@ -202,6 +202,7 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaAsset, MediaError> {
         proxy_path: None,
         proxy_ready: kind != MediaKind::Video,
         waveform_peaks: Vec::new(),
+        beat_times: Vec::new(),
     };
 
     // Long web-native MP4/WebM videos (movies > 3 min) stream directly via HTTP 206 byte ranges

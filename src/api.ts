@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AiConnectionInfo,
+  BuiltinSfxInfo,
   FinishExportResponse,
   StartExportRequest,
   StartExportResponse,
@@ -98,6 +99,56 @@ export async function fetchSystemFonts(): Promise<string[]> {
   } catch {
     return [];
   }
+}
+
+export async function fetchBuiltinSfx(): Promise<BuiltinSfxInfo[]> {
+  try {
+    const resp = await fetch(`${HTTP_BASE}/api/sfx`);
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    return Array.isArray(data?.sfx) ? data.sfx : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function addBuiltinSfxToTimeline(req: {
+  sfx_id: string;
+  start_sec: number;
+  track_id?: string;
+  volume?: number;
+}): Promise<StateEnvelope> {
+  const resp = await fetch(`${HTTP_BASE}/api/sfx/add`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...req, actor: { type: "human" } }),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ error: resp.statusText }));
+    throw new Error(err.error || "Failed to add SFX");
+  }
+  return fetchSnapshot();
+}
+
+export async function autoDuckMusicSmart(
+  musicClipId: string,
+  duckGain = 0.25,
+): Promise<{ duck_regions_count: number }> {
+  const resp = await fetch(`${HTTP_BASE}/api/smart/auto_duck`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      music_clip_id: musicClipId,
+      duck_gain: duckGain,
+      noise_db: -35,
+      actor: { type: "human" },
+    }),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ error: resp.statusText }));
+    throw new Error(err.error || "Auto-duck failed");
+  }
+  return resp.json();
 }
 
 export async function fetchSnapshot(): Promise<StateEnvelope> {
@@ -227,6 +278,15 @@ export interface CaptureFrameRequestEvent {
   max_width: number;
 }
 
+export interface ExportProjectRequestEvent {
+  request_id: string;
+  output_path: string;
+  width: number;
+  height: number;
+  fps: number;
+  crf: number;
+}
+
 export interface AiProgressEvent {
   phase: "thinking" | "tool_start" | "tool_done" | "done" | "error";
   message: string;
@@ -272,6 +332,21 @@ export async function replyFrameCapture(
       base64_jpeg: base64Jpeg,
       error: error ?? null,
       scopes: scopes ?? null,
+    }),
+  }).catch(() => {});
+}
+
+export async function replyRemoteExport(
+  requestId: string,
+  done: FinishExportResponse | null,
+  error?: string,
+): Promise<void> {
+  await fetch(`${HTTP_BASE}/api/export_remote/reply/${encodeURIComponent(requestId)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      done,
+      error: error ?? null,
     }),
   }).catch(() => {});
 }
@@ -361,11 +436,13 @@ export function subscribeLiveState(
   onUpdate: (envelope: StateEnvelope) => void,
   onCaptureFrame?: (req: CaptureFrameRequestEvent) => void,
   onAiProgress?: (ev: AiProgressEvent) => void,
+  onExportProject?: (req: ExportProjectRequestEvent) => void,
 ): () => void {
   if (isTauriRuntime()) {
     let unlistenState: (() => void) | null = null;
     let unlistenCapture: (() => void) | null = null;
     let unlistenAi: (() => void) | null = null;
+    let unlistenExport: (() => void) | null = null;
 
     listen<{ envelope: StateEnvelope }>("acut://state-changed", (event) => {
       if (event.payload?.envelope) {
@@ -395,10 +472,21 @@ export function subscribeLiveState(
       });
     }
 
+    if (onExportProject) {
+      listen<ExportProjectRequestEvent>("acut://export-project-request", (event) => {
+        if (event.payload?.request_id) {
+          onExportProject(event.payload);
+        }
+      }).then((fn) => {
+        unlistenExport = fn;
+      });
+    }
+
     return () => {
       unlistenState?.();
       unlistenCapture?.();
       unlistenAi?.();
+      unlistenExport?.();
     };
   }
 
@@ -413,6 +501,8 @@ export function subscribeLiveState(
         onCaptureFrame(parsed);
       } else if (parsed?.event === "ai_progress" && onAiProgress) {
         onAiProgress(parsed);
+      } else if (parsed?.event === "export_project_request" && onExportProject) {
+        onExportProject(parsed);
       }
     } catch {
       // Ignore malformed frames

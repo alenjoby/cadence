@@ -84,6 +84,44 @@ struct InspectFrameReply {
 }
 
 #[derive(Debug, Deserialize)]
+struct RemoteExportReply {
+    #[serde(default)]
+    done: Option<crate::export::FinishExportResponse>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddSfxRequest {
+    sfx_id: String,
+    #[serde(default)]
+    start_sec: f64,
+    #[serde(default)]
+    track_id: Option<String>,
+    #[serde(default)]
+    volume: Option<f64>,
+    #[serde(default = "default_human_actor")]
+    actor: Actor,
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoDuckRequest {
+    music_clip_id: String,
+    #[serde(default)]
+    speech_clip_id: Option<String>,
+    #[serde(default = "default_duck_gain")]
+    duck_gain: f64,
+    #[serde(default = "default_noise_db")]
+    noise_db: f64,
+    #[serde(default = "default_human_actor")]
+    actor: Actor,
+}
+
+fn default_duck_gain() -> f64 {
+    0.25
+}
+
+#[derive(Debug, Deserialize)]
 struct AnalyzeSilencesRequest {
     #[serde(default)]
     asset_id: Option<String>,
@@ -202,17 +240,24 @@ pub fn build_router(runtime: AppRuntime) -> Router {
         .route("/api/import", post(import_handler))
         .route("/api/lut", get(lut_handler))
         .route("/api/fonts", get(list_fonts_handler))
+        .route("/api/sfx", get(list_sfx_handler))
+        .route("/api/sfx/add", post(add_sfx_handler))
         .route("/api/inspect_frame", post(inspect_frame_handler))
         .route("/api/analyze/silences", post(analyze_silences_handler))
         .route("/api/analyze/scenes", post(analyze_scenes_handler))
         .route("/api/analyze/beats", post(analyze_beats_handler))
         .route("/api/smart/remove_silences", post(remove_silences_handler))
+        .route("/api/smart/auto_duck", post(auto_duck_handler))
         .route("/api/project/save", post(save_project_handler))
         .route("/api/project/load", post(load_project_handler))
         .route("/api/ai/chat", post(ai_chat_handler))
         .route("/api/export/start", post(export_start_handler))
         .route("/api/export/finish/{job_id}", post(export_finish_handler))
         .route("/api/export/cancel/{job_id}", post(export_cancel_handler))
+        .route(
+            "/api/export_remote/reply/{request_id}",
+            post(remote_export_reply_handler),
+        )
         .route("/media/{asset_id}", get(media_handler))
         .route("/thumb/{asset_id}", get(thumb_handler))
         .route("/mcp", post(mcp_handler))
@@ -658,6 +703,74 @@ async fn inspect_frame_reply_handler(
     (StatusCode::OK, Json(json!({ "resolved": resolved }))).into_response()
 }
 
+async fn remote_export_reply_handler(
+    State(rt): State<AppRuntime>,
+    Path(request_id): Path<String>,
+    Json(reply): Json<RemoteExportReply>,
+) -> impl IntoResponse {
+    let res = match (reply.done, reply.error) {
+        (Some(d), _) => Ok(d),
+        (_, Some(e)) => Err(e),
+        _ => Err("empty remote export reply".to_string()),
+    };
+    let resolved = rt.complete_remote_export(&request_id, res);
+    (StatusCode::OK, Json(json!({ "resolved": resolved }))).into_response()
+}
+
+async fn list_sfx_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({ "sfx": crate::sfx::BUILTIN_SFX_CATALOG })),
+    )
+        .into_response()
+}
+
+async fn add_sfx_handler(
+    State(rt): State<AppRuntime>,
+    Json(req): Json<AddSfxRequest>,
+) -> impl IntoResponse {
+    match rt
+        .add_builtin_sfx(
+            req.actor,
+            &req.sfx_id,
+            req.start_sec,
+            req.track_id,
+            req.volume,
+        )
+        .await
+    {
+        Ok((asset, res)) => (
+            StatusCode::OK,
+            Json(json!({ "asset": asset, "result": res })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn auto_duck_handler(
+    State(rt): State<AppRuntime>,
+    Json(req): Json<AutoDuckRequest>,
+) -> impl IntoResponse {
+    match rt
+        .auto_duck_music(
+            req.actor,
+            &req.music_clip_id,
+            req.speech_clip_id.as_deref(),
+            req.duck_gain,
+            req.noise_db,
+        )
+        .await
+    {
+        Ok((regions, res)) => (
+            StatusCode::OK,
+            Json(json!({ "duck_regions_count": regions, "result": res })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn analyze_silences_handler(
     State(rt): State<AppRuntime>,
     Json(req): Json<AnalyzeSilencesRequest>,
@@ -877,6 +990,7 @@ mod tests {
                     proxy_path: None,
                     proxy_ready: false,
                     waveform_peaks: vec![],
+                    beat_times: vec![],
                 },
             },
         )

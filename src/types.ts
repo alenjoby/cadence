@@ -21,6 +21,7 @@ export interface MediaAsset {
   proxy_path?: string | null;
   proxy_ready: boolean;
   waveform_peaks?: number[];
+  beat_times?: number[];
 }
 
 export interface Track {
@@ -41,6 +42,7 @@ export interface Transform {
   flip_v: boolean;
   opacity: number;
   blend_mode: string;
+  motion_blur?: number;
 }
 
 export interface HslAdjust {
@@ -80,6 +82,10 @@ export interface ColorGrade {
   lut_path?: string | null;
   lut_intensity: number;
   hsl?: HslMixer;
+  lift?: [number, number, number];
+  gamma?: [number, number, number];
+  gain?: [number, number, number];
+  luma_curve?: [number, number, number, number, number];
 }
 
 export type MaskGeometry =
@@ -174,20 +180,48 @@ export interface Keyframe {
   easing: string;
 }
 
+export interface SpeedPoint {
+  time_norm: number;
+  speed: number;
+}
+
+export interface DuckRegion {
+  start_sec: number;
+  end_sec: number;
+  gain: number;
+}
+
+export interface BuiltinSfxInfo {
+  id: string;
+  name: string;
+  category: string;
+  duration_sec: number;
+  description: string;
+}
+
 export type ClipKind =
   | {
       type: "media";
       asset_id: string;
       source_start_sec: number;
       speed: number;
+      speed_points?: SpeedPoint[];
       reversed: boolean;
       volume: number;
       fade_in_sec: number;
       fade_out_sec: number;
+      eq_low_db?: number;
+      eq_mid_db?: number;
+      eq_high_db?: number;
+      duck_regions?: DuckRegion[];
     }
   | {
       type: "text";
       content: string;
+      subtitle?: string | null;
+      template_id?: string | null;
+      accent_color?: string | null;
+      letter_spacing?: number | null;
       font_family: string;
       font_size: number;
       color: string;
@@ -201,6 +235,9 @@ export type ClipKind =
       effect_id: string;
       intensity: number;
       params: Record<string, number>;
+    }
+  | {
+      type: "adjustment";
     };
 
 export interface Clip {
@@ -282,10 +319,12 @@ export interface StartExportResponse {
   fps: number;
   total_frames: number;
   duration_sec: number;
+  encoder?: string;
 }
 
 export interface FinishExportResponse {
   output_path: string;
   size_bytes: number;
   frames_written: number;
+  encoder?: string;
 }

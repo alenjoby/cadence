@@ -1,11 +1,11 @@
-use crate::export::ExportManager;
+use crate::export::{ExportManager, FinishExportResponse};
+use crate::sfx::{ensure_builtin_sfx_wav, find_sfx_info};
 use acut_core::{
-    detect_beats, detect_scenes, detect_silences, extract_audio_waveform_cancellable,
-    extract_frame_jpeg_base64, extract_storyboard_jpeg_base64,
-    generate_scrub_proxy_smart_cancellable,
-    generate_thumbnail_cancellable, is_web_native_video, probe_media, ActionLogEntry, Actor,
-    BeatAnalysis, ClipKind, Command, CoreError, DispatchResult, EditorEngine, MediaAsset,
-    MediaKind, ProjectState, SceneAnalysis, SilenceAnalysis,
+    average_ramp_speed, detect_beats, detect_scenes, detect_silences,
+    extract_audio_waveform_cancellable, extract_frame_jpeg_base64, extract_storyboard_jpeg_base64,
+    generate_scrub_proxy_smart_cancellable, generate_thumbnail_cancellable, is_web_native_video,
+    probe_media, ActionLogEntry, Actor, BeatAnalysis, ClipKind, Command, CoreError, DispatchResult,
+    DuckRegion, EditorEngine, MediaAsset, MediaKind, ProjectState, SceneAnalysis, SilenceAnalysis,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -71,6 +71,14 @@ pub enum EngineEvent {
         time_sec: f64,
         max_width: u32,
     },
+    ExportProjectRequest {
+        request_id: String,
+        output_path: String,
+        width: u32,
+        height: u32,
+        fps: f64,
+        crf: u8,
+    },
     AiProgress {
         phase: String,
         message: String,
@@ -87,6 +95,8 @@ pub enum EngineEvent {
 
 type FrameWaiterMap =
     Arc<Mutex<HashMap<String, oneshot::Sender<Result<(String, Option<FrameScopes>), String>>>>>;
+type ExportWaiterMap =
+    Arc<Mutex<HashMap<String, oneshot::Sender<Result<FinishExportResponse, String>>>>>;
 
 struct AssetJobEntry {
     cancel: Arc<AtomicBool>,
@@ -101,6 +111,7 @@ pub struct AppRuntime {
     proxy_dir: PathBuf,
     export_manager: ExportManager,
     frame_waiters: FrameWaiterMap,
+    export_waiters: ExportWaiterMap,
     bg_jobs: AssetJobMap,
 }
 
@@ -113,6 +124,7 @@ impl AppRuntime {
             proxy_dir,
             export_manager: ExportManager::default(),
             frame_waiters: Arc::new(Mutex::new(HashMap::new())),
+            export_waiters: Arc::new(Mutex::new(HashMap::new())),
             bg_jobs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -313,6 +325,70 @@ impl AppRuntime {
             true
         } else {
             false
+        }
+    }
+
+    pub fn complete_remote_export(
+        &self,
+        request_id: &str,
+        result: Result<FinishExportResponse, String>,
+    ) -> bool {
+        if let Some(tx) = self.export_waiters.lock().unwrap().remove(request_id) {
+            let _ = tx.send(result);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Triggers a full 1:1 WebGL2 GPU export through the live connected Cadence GUI window
+    /// so AI/MCP agents can render the final MP4 end-to-end without human clicks.
+    pub async fn request_frontend_export(
+        &self,
+        output_path: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        fps: Option<f64>,
+        crf: Option<u8>,
+    ) -> Result<FinishExportResponse, String> {
+        if self.events.receiver_count() == 0 {
+            return Err(
+                "no live Cadence desktop window connected for GPU export; open Cadence first"
+                    .to_string(),
+            );
+        }
+        let st = self.snapshot().state;
+        if st.clips.is_empty() {
+            return Err("timeline is empty; add clips before exporting".to_string());
+        }
+        let w = ((width.unwrap_or(st.settings.width).clamp(128, 3840)) / 2) * 2;
+        let h = ((height.unwrap_or(st.settings.height).clamp(128, 3840)) / 2) * 2;
+        let f = fps.unwrap_or(st.settings.fps).clamp(12.0, 60.0);
+        let q = crf.unwrap_or(18).clamp(12, 32);
+
+        let request_id = format!("rexp_{}", Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+        self.export_waiters
+            .lock()
+            .unwrap()
+            .insert(request_id.clone(), tx);
+
+        let _ = self.events.send(EngineEvent::ExportProjectRequest {
+            request_id: request_id.clone(),
+            output_path,
+            width: w,
+            height: h,
+            fps: f,
+            crf: q,
+        });
+
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(600), rx).await;
+        self.export_waiters.lock().unwrap().remove(&request_id);
+
+        match waited {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("export channel closed unexpectedly".to_string()),
+            Err(_) => Err("export timed out after 600s".to_string()),
         }
     }
 
@@ -520,11 +596,224 @@ impl AppRuntime {
         sensitivity: f64,
     ) -> Result<BeatAnalysis, String> {
         let asset = self.resolve_target_asset(asset_id, clip_id)?;
+        let aid = asset.id.clone();
         let path = asset.path.clone();
-        tokio::task::spawn_blocking(move || detect_beats(&path, min_interval_sec, sensitivity))
+        let res = tokio::task::spawn_blocking(move || detect_beats(&path, min_interval_sec, sensitivity))
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+
+        if !res.beats.is_empty() {
+            let _ = self.dispatch(
+                Actor::Human,
+                Command::UpdateAssetBeats {
+                    asset_id: aid,
+                    beat_times: res.beats.clone(),
+                },
+            );
+        }
+        Ok(res)
+    }
+
+    /// Synthesizes (or reuses cached) studio SFX WAV and places it onto an audio track.
+    pub async fn add_builtin_sfx(
+        &self,
+        actor: Actor,
+        sfx_id: &str,
+        start_sec: f64,
+        track_id: Option<String>,
+        volume: Option<f64>,
+    ) -> Result<(MediaAsset, DispatchResult), String> {
+        let info = find_sfx_info(sfx_id).ok_or_else(|| format!("unknown sfx_id '{}'", sfx_id))?;
+        let base_dir = self.proxy_dir.clone();
+        let sid = sfx_id.to_string();
+        let wav_path = tokio::task::spawn_blocking(move || ensure_builtin_sfx_wav(&base_dir, &sid))
+            .await
+            .map_err(|e| e.to_string())??;
+        let wav_str = wav_path.to_string_lossy().to_string();
+
+        let snap = self.snapshot().state;
+        let target_track = track_id.unwrap_or_else(|| "track_audio_1".to_string());
+        let existing_asset = snap.assets.iter().find(|a| a.path == wav_str).cloned();
+
+        let asset = if let Some(a) = existing_asset {
+            a
+        } else {
+            let probe_p = wav_str.clone();
+            let mut probed = tokio::task::spawn_blocking(move || probe_media(&probe_p))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            probed.name = format!("SFX: {}", info.name);
+            probed
+        };
+
+        let mut cmds = vec![
+            Command::RegisterAsset {
+                asset: asset.clone(),
+            },
+            Command::AddMediaClip {
+                track_id: target_track,
+                asset_id: asset.id.clone(),
+                start_sec: start_sec.max(0.0),
+                duration_sec: None,
+                source_start_sec: Some(0.0),
+                name: Some(info.name.to_string()),
+            },
+        ];
+
+        let res = self
+            .dispatch(
+                actor.clone(),
+                Command::Batch {
+                    label: format!("Add SFX '{}'", info.name),
+                    commands: cmds.drain(..).collect(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        if let (Some(vol), Some(cid)) = (volume, res.created_id.clone()) {
+            let _ = self.dispatch(
+                actor,
+                Command::SetClipAudio {
+                    clip_id: cid,
+                    volume: Some(vol.clamp(0.0, 2.0)),
+                    fade_in_sec: None,
+                    fade_out_sec: None,
+                    eq_low_db: None,
+                    eq_mid_db: None,
+                    eq_high_db: None,
+                    duck_regions: None,
+                },
+            );
+        }
+
+        self.spawn_jobs_for_asset(asset.clone());
+        Ok((asset, res))
+    }
+
+    /// Automatically ducks a background music clip whenever speech/foreground dialogue is active.
+    pub async fn auto_duck_music(
+        &self,
+        actor: Actor,
+        music_clip_id: &str,
+        speech_clip_id: Option<&str>,
+        duck_gain: f64,
+        noise_db: f64,
+    ) -> Result<(usize, DispatchResult), String> {
+        let state = self.snapshot().state;
+        let music_clip = state
+            .clip_by_id(music_clip_id)
+            .cloned()
+            .ok_or_else(|| format!("music clip not found: {}", music_clip_id))?;
+
+        let speech_clips: Vec<acut_core::Clip> = if let Some(scid) = speech_clip_id {
+            let c = state
+                .clip_by_id(scid)
+                .cloned()
+                .ok_or_else(|| format!("speech clip not found: {}", scid))?;
+            vec![c]
+        } else {
+            state
+                .clips
+                .iter()
+                .filter(|c| {
+                    if c.id == music_clip_id {
+                        return false;
+                    }
+                    if let ClipKind::Media {
+                        asset_id, volume, ..
+                    } = &c.kind
+                    {
+                        if *volume < 0.1 {
+                            return false;
+                        }
+                        if let Some(a) = state.asset_by_id(asset_id) {
+                            return a.has_audio && !a.name.starts_with("SFX:");
+                        }
+                    }
+                    false
+                })
+                .cloned()
+                .collect()
+        };
+
+        if speech_clips.is_empty() {
+            return Err(
+                "no audible speech/dialogue clips (volume >= 0.1) found to duck under".to_string(),
+            );
+        }
+
+        let gain = duck_gain.clamp(0.05, 0.85);
+        let mut regions: Vec<DuckRegion> = Vec::new();
+
+        for sc in speech_clips {
+            let ClipKind::Media {
+                asset_id,
+                source_start_sec,
+                speed,
+                speed_points,
+                ..
+            } = &sc.kind
+            else {
+                continue;
+            };
+            let Some(asset) = state.asset_by_id(asset_id).cloned() else {
+                continue;
+            };
+            let path = asset.path.clone();
+            let dur = Some(asset.duration_sec);
+            let spd = average_ramp_speed(speed_points, *speed).clamp(0.1, 10.0);
+
+            if let Ok(Ok(analysis)) = tokio::task::spawn_blocking(move || {
+                detect_silences(&path, noise_db, 0.35, dur)
+            })
+            .await
+            {
+                let src_start = *source_start_sec;
+                let src_end = src_start + sc.duration_sec * spd;
+                for seg in analysis.speech_segments {
+                    let s0 = seg.start_sec.max(src_start);
+                    let s1 = seg.end_sec.min(src_end);
+                    if s1 <= s0 + 0.08 {
+                        continue;
+                    }
+                    let tl_start = sc.start_sec + (s0 - src_start) / spd;
+                    let tl_end = sc.start_sec + (s1 - src_start) / spd;
+                    // Map timeline window into music_clip local seconds
+                    let local_s = (tl_start - music_clip.start_sec - 0.12).max(0.0);
+                    let local_e =
+                        (tl_end - music_clip.start_sec + 0.18).min(music_clip.duration_sec);
+                    if local_e > local_s + 0.08 {
+                        regions.push(DuckRegion {
+                            start_sec: local_s,
+                            end_sec: local_e,
+                            gain,
+                        });
+                    }
+                }
+            }
+        }
+
+        regions.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        let count = regions.len();
+        let res = self
+            .dispatch(
+                actor,
+                Command::SetClipAudio {
+                    clip_id: music_clip_id.to_string(),
+                    volume: None,
+                    fade_in_sec: None,
+                    fade_out_sec: None,
+                    eq_low_db: None,
+                    eq_mid_db: None,
+                    eq_high_db: None,
+                    duck_regions: Some(regions),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        Ok((count, res))
     }
 
     /// Detects silences on a clip and removes dead air in a single undoable atomic batch,
@@ -794,6 +1083,38 @@ impl AppRuntime {
                             Command::UpdateAssetWaveform {
                                 asset_id,
                                 waveform_peaks: peaks,
+                            },
+                        );
+                    }
+                }
+            });
+            self.register_bg_job(&aid_key, h);
+        }
+
+        // Automatic beat grid extraction on dedicated Audio tracks/songs <= 10 minutes
+        if asset.kind == MediaKind::Audio
+            && asset.duration_sec >= 2.0
+            && asset.duration_sec <= 600.0
+            && asset.beat_times.is_empty()
+        {
+            let runtime = self.clone();
+            let src_path = asset.path.clone();
+            let asset_id = asset.id.clone();
+            let aid_key = asset.id.clone();
+            let cancel_flag = cancel;
+            let h = rt_handle.spawn(async move {
+                let res =
+                    tokio::task::spawn_blocking(move || detect_beats(&src_path, 0.35, 0.65)).await;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(Ok(beats)) = res {
+                    if !beats.beats.is_empty() {
+                        let _ = runtime.dispatch(
+                            Actor::Human,
+                            Command::UpdateAssetBeats {
+                                asset_id,
+                                beat_times: beats.beats,
                             },
                         );
                     }

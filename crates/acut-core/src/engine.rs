@@ -169,7 +169,10 @@ impl EditorEngine {
                     self.record_log(actor, cmd_name, &summary, None);
                 } else if matches!(
                     cmd_name,
-                    "update_asset_proxy" | "update_asset_thumbnail" | "update_asset_waveform"
+                    "update_asset_proxy"
+                        | "update_asset_thumbnail"
+                        | "update_asset_waveform"
+                        | "update_asset_beats"
                 ) {
                     // Metadata updates bump state revision for live UI refresh without polluting undo/redo
                     working.revision += 1;
@@ -480,6 +483,22 @@ fn apply_mutation(
             asset.waveform_peaks = waveform_peaks;
             Ok((format!("Waveform ready for '{}'", asset.name), None))
         }
+        Command::UpdateAssetBeats {
+            asset_id,
+            beat_times,
+        } => {
+            let asset = state
+                .assets
+                .iter_mut()
+                .find(|a| a.id == asset_id)
+                .ok_or_else(|| CoreError::AssetNotFound(asset_id.clone()))?;
+            let count = beat_times.len();
+            asset.beat_times = beat_times;
+            Ok((
+                format!("Detected {} beat markers for '{}'", count, asset.name),
+                None,
+            ))
+        }
         Command::AddTrack { name, kind } => {
             let id = format!("track_{}", Uuid::new_v4().simple());
             state.tracks.push(Track {
@@ -556,10 +575,15 @@ fn apply_mutation(
                     asset_id,
                     source_start_sec: src_start,
                     speed: 1.0,
+                    speed_points: Vec::new(),
                     reversed: false,
                     volume: 1.0,
                     fade_in_sec: 0.0,
                     fade_out_sec: 0.0,
+                    eq_low_db: 0.0,
+                    eq_mid_db: 0.0,
+                    eq_high_db: 0.0,
+                    duck_regions: Vec::new(),
                 },
                 transform: Transform::default(),
                 color: ColorGrade::default(),
@@ -577,6 +601,10 @@ fn apply_mutation(
             content,
             start_sec,
             duration_sec,
+            subtitle,
+            template_id,
+            accent_color,
+            letter_spacing,
             font_size,
             color,
             bg_color,
@@ -597,6 +625,10 @@ fn apply_mutation(
                 duration_sec: duration_sec.clamp(0.2, MAX_CLIP_DURATION_SEC),
                 kind: ClipKind::Text {
                     content: content.clone(),
+                    subtitle,
+                    template_id,
+                    accent_color,
+                    letter_spacing,
                     font_family: "Inter".to_string(),
                     font_size: font_size.unwrap_or(54.0).clamp(10.0, 240.0),
                     color: color.unwrap_or_else(|| "#FFFFFF".to_string()),
@@ -615,6 +647,36 @@ fn apply_mutation(
             });
             state.selected_clip_id = Some(clip_id.clone());
             Ok((format!("Added text '{}'", content), Some(clip_id)))
+        }
+        Command::AddAdjustmentClip {
+            track_id,
+            start_sec,
+            duration_sec,
+            name,
+        } => {
+            ensure_track_unlocked(state, &track_id)?;
+            let clip_id = format!("adj_{}", Uuid::new_v4().simple());
+            let clean_name = name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Adjustment Layer".to_string());
+            state.clips.push(Clip {
+                id: clip_id.clone(),
+                track_id,
+                name: clean_name.clone(),
+                start_sec: start_sec.max(0.0),
+                duration_sec: duration_sec.clamp(0.2, MAX_CLIP_DURATION_SEC),
+                kind: ClipKind::Adjustment {},
+                transform: Transform::default(),
+                color: ColorGrade::default(),
+                chroma_key: ChromaKey::default(),
+                mask: MaskConfig::default(),
+                adjustment_masks: Vec::new(),
+                transition_out: None,
+                keyframes: Vec::new(),
+            });
+            state.selected_clip_id = Some(clip_id.clone());
+            Ok((format!("Added adjustment layer '{}'", clean_name), Some(clip_id)))
         }
         Command::AddEffectClip {
             track_id,
@@ -828,6 +890,7 @@ fn apply_mutation(
             clip_id,
             speed,
             reversed,
+            keep_duration,
         } => {
             let clip_copy = state
                 .clip_by_id(&clip_id)
@@ -835,6 +898,7 @@ fn apply_mutation(
                 .clone();
             ensure_track_unlocked(state, &clip_copy.track_id)?;
             let safe_speed = speed.clamp(0.1, 10.0);
+            let lock_dur = keep_duration.unwrap_or(false);
             let is_video_track = state
                 .tracks
                 .iter()
@@ -842,6 +906,20 @@ fn apply_mutation(
                 .map(|t| t.kind == TrackKind::Video)
                 .unwrap_or(false);
             let old_end = clip_copy.start_sec + clip_copy.duration_sec;
+
+            let max_locked_dur = match &clip_copy.kind {
+                ClipKind::Media {
+                    asset_id,
+                    source_start_sec,
+                    ..
+                } => match state.asset_by_id(asset_id) {
+                    Some(a) if a.kind != MediaKind::Image => {
+                        ((a.duration_sec - *source_start_sec) / safe_speed).max(0.2)
+                    }
+                    _ => MAX_CLIP_DURATION_SEC,
+                },
+                _ => MAX_CLIP_DURATION_SEC,
+            };
 
             let (clip_name, delta) = {
                 let clip = state
@@ -851,17 +929,24 @@ fn apply_mutation(
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
                 if let ClipKind::Media {
                     speed: ref mut old_speed,
+                    speed_points: ref mut pts,
                     reversed: ref mut rev,
                     ..
                 } = clip.kind
                 {
-                    let ratio = *old_speed / safe_speed;
+                    let prev_eff = average_ramp_speed(pts, *old_speed);
+                    let ratio = prev_eff / safe_speed;
                     *old_speed = safe_speed;
+                    pts.clear();
                     if let Some(r) = reversed {
                         *rev = r;
                     }
                     let old_dur = clip.duration_sec;
-                    clip.duration_sec = (old_dur * ratio).clamp(0.2, MAX_CLIP_DURATION_SEC);
+                    if lock_dur {
+                        clip.duration_sec = old_dur.min(max_locked_dur).clamp(0.2, MAX_CLIP_DURATION_SEC);
+                    } else {
+                        clip.duration_sec = (old_dur * ratio).clamp(0.2, MAX_CLIP_DURATION_SEC);
+                    }
                     (clip.name.clone(), clip.duration_sec - old_dur)
                 } else {
                     return Err(CoreError::InvalidOperation(
@@ -870,9 +955,8 @@ fn apply_mutation(
                 }
             };
 
-            // Magnetic ripple-shift subsequent clips on primary Video tracks so speed changes
-            // never leave accidental black gaps or overlapping clips.
-            if is_video_track && delta.abs() > 1e-4 {
+            // Magnetic ripple-shift subsequent clips on primary Video tracks (unless keep_duration is true)
+            if !lock_dur && is_video_track && delta.abs() > 1e-4 {
                 for other in state.clips.iter_mut() {
                     if other.track_id == clip_copy.track_id
                         && other.id != clip_id
@@ -883,13 +967,97 @@ fn apply_mutation(
                 }
             }
 
-            Ok((format!("Set '{}' speed to {:.2}x", clip_name, safe_speed), None))
+            Ok((
+                format!(
+                    "Set '{}' speed to {:.2}x{}",
+                    clip_name,
+                    safe_speed,
+                    if lock_dur { " (slot duration locked)" } else { "" }
+                ),
+                None,
+            ))
+        }
+        Command::SetClipSpeedRamp {
+            clip_id,
+            points,
+            keep_duration,
+        } => {
+            let clip_copy = state
+                .clip_by_id(&clip_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?
+                .clone();
+            ensure_track_unlocked(state, &clip_copy.track_id)?;
+            let lock_dur = keep_duration.unwrap_or(true);
+            let is_video_track = state
+                .tracks
+                .iter()
+                .find(|t| t.id == clip_copy.track_id)
+                .map(|t| t.kind == TrackKind::Video)
+                .unwrap_or(false);
+            let old_end = clip_copy.start_sec + clip_copy.duration_sec;
+
+            let mut cleaned: Vec<SpeedPoint> = points
+                .into_iter()
+                .map(|p| SpeedPoint {
+                    time_norm: p.time_norm.clamp(0.0, 1.0),
+                    speed: p.speed.clamp(0.1, 8.0),
+                })
+                .collect();
+            cleaned.sort_by(|a, b| a.time_norm.total_cmp(&b.time_norm));
+
+            let (clip_name, avg_spd, delta) = {
+                let clip = state
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.id == clip_id)
+                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                if let ClipKind::Media {
+                    speed,
+                    ref mut speed_points,
+                    ..
+                } = clip.kind
+                {
+                    let prev_eff = average_ramp_speed(speed_points, speed);
+                    let next_eff = average_ramp_speed(&cleaned, speed);
+                    *speed_points = cleaned;
+                    let old_dur = clip.duration_sec;
+                    if !lock_dur {
+                        clip.duration_sec =
+                            (old_dur * (prev_eff / next_eff)).clamp(0.2, MAX_CLIP_DURATION_SEC);
+                    }
+                    (clip.name.clone(), next_eff, clip.duration_sec - old_dur)
+                } else {
+                    return Err(CoreError::InvalidOperation(
+                        "speed ramp only applies to media clips".into(),
+                    ));
+                }
+            };
+
+            if !lock_dur && is_video_track && delta.abs() > 1e-4 {
+                for other in state.clips.iter_mut() {
+                    if other.track_id == clip_copy.track_id
+                        && other.id != clip_id
+                        && other.start_sec >= old_end - 0.05
+                    {
+                        other.start_sec = (other.start_sec + delta).max(0.0);
+                    }
+                }
+            }
+
+            Ok((
+                format!("Updated speed ramp on '{}' (avg {:.2}x)", clip_name, avg_spd),
+                None,
+            ))
         }
         Command::SetClipAudio {
             clip_id,
             volume,
             fade_in_sec,
             fade_out_sec,
+            eq_low_db,
+            eq_mid_db,
+            eq_high_db,
+            duck_regions,
         } => {
             let clip = state
                 .clips
@@ -900,6 +1068,10 @@ fn apply_mutation(
                 volume: ref mut v,
                 fade_in_sec: ref mut fi,
                 fade_out_sec: ref mut fo,
+                eq_low_db: ref mut el,
+                eq_mid_db: ref mut em,
+                eq_high_db: ref mut eh,
+                duck_regions: ref mut dr,
                 ..
             } = clip.kind
             {
@@ -911,6 +1083,26 @@ fn apply_mutation(
                 }
                 if let Some(val) = fade_out_sec {
                     *fo = val.clamp(0.0, 10.0);
+                }
+                if let Some(val) = eq_low_db {
+                    *el = val.clamp(-15.0, 15.0);
+                }
+                if let Some(val) = eq_mid_db {
+                    *em = val.clamp(-15.0, 15.0);
+                }
+                if let Some(val) = eq_high_db {
+                    *eh = val.clamp(-15.0, 15.0);
+                }
+                if let Some(regions) = duck_regions {
+                    *dr = regions
+                        .into_iter()
+                        .filter(|r| r.end_sec > r.start_sec + 0.02)
+                        .map(|r| DuckRegion {
+                            start_sec: r.start_sec.max(0.0),
+                            end_sec: r.end_sec.max(0.0),
+                            gain: r.gain.clamp(0.0, 1.0),
+                        })
+                        .collect();
                 }
                 Ok((format!("Updated audio for '{}'", clip.name), None))
             } else {
@@ -944,6 +1136,14 @@ fn apply_mutation(
             color.sharpen = color.sharpen.clamp(0.0, 1.0);
             color.fade = color.fade.clamp(0.0, 1.0);
             color.lut_intensity = color.lut_intensity.clamp(0.0, 1.0);
+            for i in 0..3 {
+                color.lift[i] = color.lift[i].clamp(-0.5, 0.5);
+                color.gamma[i] = color.gamma[i].clamp(-0.5, 0.5);
+                color.gain[i] = color.gain[i].clamp(-0.5, 0.5);
+            }
+            for i in 0..5 {
+                color.luma_curve[i] = color.luma_curve[i].clamp(0.0, 1.0);
+            }
             let clip = state
                 .clips
                 .iter_mut()
@@ -1131,6 +1331,10 @@ fn apply_mutation(
         Command::UpdateTextClip {
             clip_id,
             content,
+            subtitle,
+            template_id,
+            accent_color,
+            letter_spacing,
             font_family,
             font_size,
             color,
@@ -1146,6 +1350,10 @@ fn apply_mutation(
                 .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
             if let ClipKind::Text {
                 content: ref mut c,
+                subtitle: ref mut sub,
+                template_id: ref mut tmpl,
+                accent_color: ref mut acc,
+                letter_spacing: ref mut ls,
                 font_family: ref mut ff,
                 font_size: ref mut fs,
                 color: ref mut col,
@@ -1158,6 +1366,18 @@ fn apply_mutation(
                 if let Some(v) = content {
                     *c = v.clone();
                     clip.name = v.chars().take(24).collect();
+                }
+                if let Some(v) = subtitle {
+                    *sub = v;
+                }
+                if let Some(v) = template_id {
+                    *tmpl = v;
+                }
+                if let Some(v) = accent_color {
+                    *acc = v;
+                }
+                if let Some(v) = letter_spacing {
+                    *ls = v.map(|x| x.clamp(-10.0, 60.0));
                 }
                 if let Some(v) = font_family {
                     *ff = v;
@@ -1332,6 +1552,7 @@ mod tests {
             proxy_path: None,
             proxy_ready: false,
             waveform_peaks: vec![],
+            beat_times: vec![],
         }
     }
 
@@ -1392,6 +1613,10 @@ mod tests {
                             content: "INTRO".into(),
                             start_sec: 0.5,
                             duration_sec: 3.0,
+                            subtitle: None,
+                            template_id: None,
+                            accent_color: None,
+                            letter_spacing: None,
                             font_size: Some(64.0),
                             color: None,
                             bg_color: None,
@@ -1507,6 +1732,10 @@ mod tests {
                     content: "Part 1".into(),
                     start_sec: 0.0,
                     duration_sec: 5.0,
+                    subtitle: None,
+                    template_id: None,
+                    accent_color: None,
+                    letter_spacing: None,
                     font_size: None,
                     color: None,
                     bg_color: None,
@@ -1539,6 +1768,10 @@ mod tests {
                     content: "Human Note".into(),
                     start_sec: 10.0,
                     duration_sec: 3.0,
+                    subtitle: None,
+                    template_id: None,
+                    accent_color: None,
+                    letter_spacing: None,
                     font_size: None,
                     color: None,
                     bg_color: None,
@@ -1659,5 +1892,130 @@ mod tests {
             engine.state().clip_by_id(&clip_id).unwrap().adjustment_masks.len(),
             1
         );
+    }
+
+    #[test]
+    fn adjustment_layer_speed_ramp_lock_duration_and_eq() {
+        let mut engine = EditorEngine::new("Pro Features Test");
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::RegisterAsset {
+                    asset: sample_video_asset(),
+                },
+            )
+            .unwrap();
+
+        let c1 = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddMediaClip {
+                    track_id: "track_video_1".into(),
+                    asset_id: "asset_1".into(),
+                    start_sec: 0.0,
+                    duration_sec: Some(4.0),
+                    source_start_sec: Some(0.0),
+                    name: None,
+                },
+            )
+            .unwrap()
+            .created_id
+            .unwrap();
+
+        let c2 = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddMediaClip {
+                    track_id: "track_video_1".into(),
+                    asset_id: "asset_1".into(),
+                    start_sec: 4.0,
+                    duration_sec: Some(4.0),
+                    source_start_sec: Some(4.0),
+                    name: None,
+                },
+            )
+            .unwrap()
+            .created_id
+            .unwrap();
+
+        // Lock-duration speed: slowing c1 to 0.75x with keep_duration=true keeps c2 at 4.0s
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::SetClipSpeed {
+                    clip_id: c1.clone(),
+                    speed: 0.75,
+                    reversed: None,
+                    keep_duration: Some(true),
+                },
+            )
+            .unwrap();
+        assert!((engine.state().clip_by_id(&c1).unwrap().duration_sec - 4.0).abs() < 0.001);
+        assert!((engine.state().clip_by_id(&c2).unwrap().start_sec - 4.0).abs() < 0.001);
+
+        // Speed ramp
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::SetClipSpeedRamp {
+                    clip_id: c1.clone(),
+                    points: vec![
+                        SpeedPoint {
+                            time_norm: 0.0,
+                            speed: 2.5,
+                        },
+                        SpeedPoint {
+                            time_norm: 0.5,
+                            speed: 0.4,
+                        },
+                        SpeedPoint {
+                            time_norm: 1.0,
+                            speed: 1.5,
+                        },
+                    ],
+                    keep_duration: Some(true),
+                },
+            )
+            .unwrap();
+
+        // Audio EQ & ducking
+        engine
+            .dispatch(
+                Actor::Human,
+                Command::SetClipAudio {
+                    clip_id: c1.clone(),
+                    volume: Some(0.9),
+                    fade_in_sec: None,
+                    fade_out_sec: None,
+                    eq_low_db: Some(3.5),
+                    eq_mid_db: Some(-2.0),
+                    eq_high_db: Some(2.0),
+                    duck_regions: Some(vec![DuckRegion {
+                        start_sec: 1.0,
+                        end_sec: 2.5,
+                        gain: 0.25,
+                    }]),
+                },
+            )
+            .unwrap();
+
+        // Adjustment Layer
+        let adj = engine
+            .dispatch(
+                Actor::Human,
+                Command::AddAdjustmentClip {
+                    track_id: "track_effect_1".into(),
+                    start_sec: 0.0,
+                    duration_sec: 8.0,
+                    name: Some("Master Film Grade".into()),
+                },
+            )
+            .unwrap()
+            .created_id
+            .unwrap();
+        assert!(matches!(
+            engine.state().clip_by_id(&adj).unwrap().kind,
+            ClipKind::Adjustment {}
+        ));
     }
 }

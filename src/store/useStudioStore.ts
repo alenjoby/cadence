@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import {
+  addBuiltinSfxToTimeline,
+  autoDuckMusicSmart,
   detectBeatsSmart,
   detectScenesSmart,
   dispatchHumanCommand,
@@ -18,7 +20,7 @@ import {
 import { playheadClock } from "../engine/playheadClock";
 import type { AiConnectionInfo, Clip, MediaAsset, StateEnvelope } from "../types";
 
-export type LeftBinTab = "media" | "filters" | "effects" | "titles" | "transitions";
+export type LeftBinTab = "media" | "filters" | "effects" | "sfx" | "titles" | "transitions";
 export type InspectorMode = "inspector" | "chat" | "activity";
 export type MediaInspectorTab = "transform" | "color" | "keymask" | "transition" | "audio";
 export type AiProviderId = "gemini" | "openai" | "anthropic" | "openrouter" | "ollama" | "custom";
@@ -71,6 +73,7 @@ interface StudioStore {
   localPlayhead: number;
   isPlaying: boolean;
   beatMarkers: number[];
+  showBeatMarkers: boolean;
   lastBpm: number | null;
   webglError: string | null;
 
@@ -84,7 +87,7 @@ interface StudioStore {
   showExportModal: boolean;
   showAiModal: boolean;
   showShortcutsModal: boolean;
-  smartBusy: "silence" | "scenes" | "beats" | null;
+  smartBusy: "silence" | "scenes" | "beats" | "duck" | null;
   toast: { id: number; message: string; tone: "neutral" | "success" | "error" } | null;
 
   // Built-in AI Chat state
@@ -110,6 +113,7 @@ interface StudioStore {
   setIsPlaying: (playing: boolean) => void;
   togglePlaying: () => void;
   setBeatMarkers: (markers: number[], bpm?: number | null) => void;
+  setShowBeatMarkers: (show: boolean) => void;
   setWebglError: (err: string | null) => void;
   setLeftBinTab: (tab: LeftBinTab) => void;
   setInspectorMode: (mode: InspectorMode) => void;
@@ -132,16 +136,23 @@ interface StudioStore {
   addAssetAtPlayhead: (asset: MediaAsset, trackId?: string) => Promise<void>;
   addTextPreset: (opts?: {
     content?: string;
+    subtitle?: string | null;
+    templateId?: string | null;
+    accentColor?: string | null;
+    letterSpacing?: number | null;
     animation?: string;
     fontSize?: number;
     bgColor?: string | null;
   }) => Promise<void>;
   addEffectPreset: (effectId: string, name: string, intensity?: number) => Promise<void>;
+  addAdjustmentLayer: (name?: string) => Promise<void>;
+  addSfxPreset: (sfxId: string, name: string) => Promise<void>;
   splitSelectedAtPlayhead: () => Promise<void>;
   setAspectPreset: (width: number, height: number) => Promise<void>;
   runRemoveSilences: (clip: Clip) => Promise<void>;
   runSplitOnScenes: (clip: Clip) => Promise<void>;
   runDetectBeats: (clip: Clip) => Promise<void>;
+  runAutoDuck: (clip: Clip, duckGain?: number) => Promise<void>;
 }
 
 let toastSeq = 0;
@@ -152,6 +163,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   localPlayhead: 0,
   isPlaying: false,
   beatMarkers: [],
+  showBeatMarkers: true,
   lastBpm: null,
   webglError: null,
 
@@ -290,8 +302,10 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   setBeatMarkers: (markers, bpm) =>
     set((s) => ({
       beatMarkers: markers,
+      showBeatMarkers: markers.length > 0 ? true : s.showBeatMarkers,
       lastBpm: bpm === undefined ? s.lastBpm : bpm,
     })),
+  setShowBeatMarkers: (show) => set({ showBeatMarkers: show }),
   setWebglError: (err) => set({ webglError: err }),
   setLeftBinTab: (tab) => set({ leftBinTab: tab }),
   setInspectorMode: (mode) => set({ inspectorMode: mode }),
@@ -407,12 +421,16 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       command: "add_text_clip",
       track_id: "track_text_1",
       content: opts?.content ?? "Cadence Title",
+      subtitle: opts?.subtitle ?? null,
+      template_id: opts?.templateId ?? null,
+      accent_color: opts?.accentColor ?? null,
+      letter_spacing: opts?.letterSpacing ?? null,
       start_sec: Math.round(get().localPlayhead * 1000) / 1000,
       duration_sec: 4.0,
       font_size: opts?.fontSize ?? 64,
       color: "#F5F7FA",
-      bg_color: opts?.bgColor === undefined ? "rgba(11,12,15,0.72)" : opts.bgColor,
-      animation: opts?.animation ?? "pop",
+      bg_color: opts?.bgColor === undefined ? null : opts.bgColor,
+      animation: opts?.animation ?? "editorial_fade",
     });
   },
 
@@ -427,6 +445,39 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       intensity,
       params: {},
     });
+  },
+
+  addAdjustmentLayer: async (name = "Master Adjustment Layer") => {
+    const st = get().envelope?.state;
+    const totalDur =
+      st?.clips.reduce((acc, c) => Math.max(acc, c.start_sec + c.duration_sec), 0) ?? 0;
+    const startSec = totalDur > 0.2 ? 0 : Math.round(get().localPlayhead * 1000) / 1000;
+    const durationSec = totalDur > 0.5 ? totalDur : 6.0;
+    await get().dispatch({
+      command: "add_adjustment_clip",
+      track_id: "track_effect_1",
+      start_sec: startSec,
+      duration_sec: durationSec,
+      name,
+    });
+    set({ mediaInspectorTab: "color" });
+    get().notify("Added Adjustment Layer spanning timeline. Grade applies to all clips underneath.", "success");
+  },
+
+  addSfxPreset: async (sfxId, name) => {
+    try {
+      const startSec = Math.round(get().localPlayhead * 1000) / 1000;
+      const next = await addBuiltinSfxToTimeline({
+        sfx_id: sfxId,
+        start_sec: startSec,
+        track_id: "track_audio_1",
+        volume: 0.9,
+      });
+      set({ envelope: next });
+      get().notify(`Added ${name} at ${startSec.toFixed(2)}s`, "success");
+    } catch (err) {
+      get().notify(err instanceof Error ? err.message : "Failed to add SFX", "error");
+    }
   },
 
   splitSelectedAtPlayhead: async () => {
@@ -522,13 +573,30 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       const timelineBeats = res.beats
         .filter((b) => b >= srcStart && b <= srcEnd)
         .map((b) => clip.start_sec + (b - srcStart) / spd);
-      set({ beatMarkers: timelineBeats, lastBpm: res.estimated_bpm });
+      set({ beatMarkers: timelineBeats, showBeatMarkers: true, lastBpm: res.estimated_bpm });
       get().notify(
         `Detected ${timelineBeats.length} beats${res.estimated_bpm ? ` at ~${res.estimated_bpm} BPM` : ""}.`,
         "success",
       );
     } catch (err) {
       get().notify(err instanceof Error ? err.message : "Beat detection failed", "error");
+    } finally {
+      set({ smartBusy: null });
+    }
+  },
+
+  runAutoDuck: async (clip, duckGain = 0.25) => {
+    set({ smartBusy: "duck" });
+    try {
+      const res = await autoDuckMusicSmart(clip.id, duckGain);
+      get().notify(
+        res.duck_regions_count > 0
+          ? `Auto-ducked music across ${res.duck_regions_count} dialogue span(s).`
+          : "Cleared duck regions (no active dialogue spans found).",
+        "success",
+      );
+    } catch (err) {
+      get().notify(err instanceof Error ? err.message : "Auto-duck failed", "error");
     } finally {
       set({ smartBusy: null });
     }

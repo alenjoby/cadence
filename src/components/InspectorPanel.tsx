@@ -121,6 +121,46 @@ const TEXT_ANIMATIONS = [
   { id: "glitch_text", label: "Glitch Text" },
 ];
 
+const TITLE_TEMPLATES = [
+  { id: "none", label: "Custom" },
+  { id: "cinema_lower_third", label: "Lower Third" },
+  { id: "editorial_split", label: "Editorial Split" },
+  { id: "minimal_chapter", label: "Chapter" },
+  { id: "glass_badge", label: "Glass Badge" },
+  { id: "accent_bracket", label: "Brackets" },
+];
+
+const SPEED_RAMP_PRESETS = [
+  {
+    name: "Hero Drop",
+    points: [
+      { time_norm: 0, speed: 2.2 },
+      { time_norm: 0.4, speed: 0.45 },
+      { time_norm: 0.72, speed: 0.45 },
+      { time_norm: 1.0, speed: 1.8 },
+    ],
+  },
+  {
+    name: "Whip Pop",
+    points: [
+      { time_norm: 0, speed: 3.0 },
+      { time_norm: 0.35, speed: 0.55 },
+      { time_norm: 1.0, speed: 1.0 },
+    ],
+  },
+  {
+    name: "Build Up",
+    points: [
+      { time_norm: 0, speed: 0.6 },
+      { time_norm: 0.55, speed: 1.0 },
+      { time_norm: 1.0, speed: 2.6 },
+    ],
+  },
+];
+
+const CURVE_LABELS = ["Blacks", "Shadows", "Mid", "High", "Whites"];
+const DEFAULT_CURVE: [number, number, number, number, number] = [0, 0.25, 0.5, 0.75, 1];
+
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) => {
   const envelope = useStudioStore((s) => s.envelope);
   const inspectorMode = useStudioStore((s) => s.inspectorMode);
@@ -135,6 +175,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
   const chatSending = useStudioStore((s) => s.chatSending);
   const [lutCategory, setLutCategory] = useState<string>("All");
   const [activeHslKey, setActiveHslKey] = useState<keyof HslMixer>("green");
+  const [activeWheelTab, setActiveWheelTab] = useState<"lift" | "gamma" | "gain">("gamma");
+  const [keepDurationOnSpeed, setKeepDurationOnSpeed] = useState<boolean>(true);
   const [systemFonts, setSystemFonts] = useState<string[]>(FONT_FAMILIES);
   const [fontSearch, setFontSearch] = useState<string>("");
   const prevMaskCountRef = useRef<number>(0);
@@ -153,6 +195,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
   const runRemoveSilences = useStudioStore((s) => s.runRemoveSilences);
   const runSplitOnScenes = useStudioStore((s) => s.runSplitOnScenes);
   const runDetectBeats = useStudioStore((s) => s.runDetectBeats);
+  const runAutoDuck = useStudioStore((s) => s.runAutoDuck);
 
   const selectedClipId = envelope?.state.selected_clip_id ?? null;
   const selectedClip =
@@ -390,6 +433,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
         step={0.01}
         onChange={(v) => updateTransform({ opacity: v })}
       />
+      {clip.kind.type !== "adjustment" && (
+        <StudioSlider
+          label="Keyframe Motion Blur"
+          info="Adds directional shutter motion blur whenever keyframes animate position or zoom scale."
+          value={clip.transform.motion_blur ?? 0}
+          defaultValue={0}
+          min={0}
+          max={1}
+          step={0.02}
+          onChange={(v) => updateTransform({ motion_blur: v })}
+        />
+      )}
 
       <div className="grid grid-cols-2 gap-2 pt-1">
         <button
@@ -618,6 +673,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
                 vignette: 0,
                 sharpen: 0,
                 fade: 0,
+                lift: [0, 0, 0],
+                gamma: [0, 0, 0],
+                gain: [0, 0, 0],
+                luma_curve: [...DEFAULT_CURVE],
               })
             }
             className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center gap-1 transition-colors"
@@ -764,6 +823,138 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
                 onPreviewChange={(v) => patchHsl({ lum: v }, false)}
                 onChange={(v) => patchHsl({ lum: v }, true)}
               />
+            </div>
+          );
+        })()}
+
+        {/* DaVinci 3-Way Color Wheels (Lift / Gamma / Gain) */}
+        {(() => {
+          const lift = clip.color.lift ?? [0, 0, 0];
+          const gamma = clip.color.gamma ?? [0, 0, 0];
+          const gain = clip.color.gain ?? [0, 0, 0];
+          const activeVec: [number, number, number] =
+            activeWheelTab === "lift" ? [...lift] : activeWheelTab === "gamma" ? [...gamma] : [...gain];
+          const patchWheel = (idx: 0 | 1 | 2, val: number, commit: boolean) => {
+            const next: [number, number, number] = [...activeVec] as [number, number, number];
+            next[idx] = val;
+            const patch = { [activeWheelTab]: next } as Partial<ColorGrade>;
+            if (commit) updateColor(patch);
+            else previewColor(patch);
+          };
+          return (
+            <div className="space-y-2.5 pb-3 border-b border-[var(--border-subtle)]">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Color Wheels
+                  </span>
+                  <InfoTip
+                    title="3-Way Color Wheels"
+                    description="Tint Shadows (Lift), Midtones (Gamma), and Highlights (Gain) independently in RGB."
+                    size={11}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => updateColor({ [activeWheelTab]: [0, 0, 0] } as Partial<ColorGrade>)}
+                  className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  Reset {activeWheelTab}
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1 bg-[var(--bg-base)] p-1 rounded-[7px] border border-[var(--border-subtle)]">
+                {(
+                  [
+                    { id: "lift", label: "Lift (Shadows)" },
+                    { id: "gamma", label: "Gamma (Mids)" },
+                    { id: "gain", label: "Gain (High)" },
+                  ] as const
+                ).map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => setActiveWheelTab(w.id)}
+                    className={`py-1 rounded-[5px] text-[10px] font-medium transition-colors ${
+                      activeWheelTab === w.id
+                        ? "bg-[var(--bg-elevated)] text-[var(--accent)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {w.label.split(" ")[0]}
+                  </button>
+                ))}
+              </div>
+              <StudioSlider label="Red" info="Shifts Red balance for this tonal zone." value={activeVec[0]} defaultValue={0} min={-0.35} max={0.35} step={0.01} bipolar trackGradient="linear-gradient(90deg, #32B8C6 0%, #8C929C 50%, #E85555 100%)" onPreviewChange={(v) => patchWheel(0, v, false)} onChange={(v) => patchWheel(0, v, true)} />
+              <StudioSlider label="Green" info="Shifts Green balance for this tonal zone." value={activeVec[1]} defaultValue={0} min={-0.35} max={0.35} step={0.01} bipolar trackGradient="linear-gradient(90deg, #C856D6 0%, #8C929C 50%, #4ECB71 100%)" onPreviewChange={(v) => patchWheel(1, v, false)} onChange={(v) => patchWheel(1, v, true)} />
+              <StudioSlider label="Blue" info="Shifts Blue balance for this tonal zone." value={activeVec[2]} defaultValue={0} min={-0.35} max={0.35} step={0.01} bipolar trackGradient="linear-gradient(90deg, #DFC341 0%, #8C929C 50%, #4E82E0 100%)" onPreviewChange={(v) => patchWheel(2, v, false)} onChange={(v) => patchWheel(2, v, true)} />
+            </div>
+          );
+        })()}
+
+        {/* 5-Point Luma Tone Curve */}
+        {(() => {
+          const curve: [number, number, number, number, number] =
+            clip.color.luma_curve && clip.color.luma_curve.length === 5
+              ? ([...clip.color.luma_curve] as [number, number, number, number, number])
+              : [...DEFAULT_CURVE];
+          const setPt = (i: number, val: number, commit: boolean) => {
+            const next = [...curve] as [number, number, number, number, number];
+            next[i] = val;
+            if (commit) updateColor({ luma_curve: next });
+            else previewColor({ luma_curve: next });
+          };
+          const polyPts = curve.map((v, i) => `${i * 25},${(1 - v) * 60}`).join(" ");
+          return (
+            <div className="space-y-2.5 pb-3 border-b border-[var(--border-subtle)]">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Luma Tone Curve
+                  </span>
+                  <InfoTip
+                    title="5-Point GPU Tone Curve"
+                    description="Smooth Catmull-Rom luminance spline from black point to white point."
+                    size={11}
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => updateColor({ luma_curve: [0.04, 0.21, 0.5, 0.79, 0.96] })}
+                    className="text-[10px] text-[var(--lavender)] hover:underline"
+                  >
+                    S-Curve
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateColor({ luma_curve: [...DEFAULT_CURVE] })}
+                    className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    Reset
+                  </button>
+                </div>
+              </div>
+              <svg viewBox="0 0 100 60" className="w-full h-14 rounded-[7px] bg-[var(--bg-base)] border border-[var(--border-subtle)]">
+                <line x1="0" y1="60" x2="100" y2="0" stroke="rgba(255,255,255,0.12)" strokeDasharray="3 3" />
+                <polyline fill="none" stroke="#A7E8B5" strokeWidth="1.8" points={polyPts} />
+                {curve.map((v, i) => (
+                  <circle key={i} cx={i * 25} cy={(1 - v) * 60} r="2.6" fill="#FFFFFF" stroke="#111E16" strokeWidth="1" />
+                ))}
+              </svg>
+              {CURVE_LABELS.map((lbl, idx) => (
+                <StudioSlider
+                  key={lbl}
+                  label={lbl}
+                  info={`Output luminance at the ${lbl} anchor point.`}
+                  value={curve[idx]}
+                  defaultValue={DEFAULT_CURVE[idx]}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  onPreviewChange={(v) => setPt(idx, v, false)}
+                  onChange={(v) => setPt(idx, v, true)}
+                />
+              ))}
             </div>
           );
         })()}
@@ -1371,6 +1562,113 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
         />
 
         <div className="pt-3 border-t border-[var(--border-subtle)] space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              3-Band Audio EQ
+            </span>
+            {(Math.abs(mk.eq_low_db ?? 0) > 0.1 ||
+              Math.abs(mk.eq_mid_db ?? 0) > 0.1 ||
+              Math.abs(mk.eq_high_db ?? 0) > 0.1) && (
+              <button
+                type="button"
+                onClick={() =>
+                  dispatch({
+                    command: "set_clip_audio",
+                    clip_id: clip.id,
+                    eq_low_db: 0,
+                    eq_mid_db: 0,
+                    eq_high_db: 0,
+                  })
+                }
+                className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                Reset EQ
+              </button>
+            )}
+          </div>
+          <StudioSlider
+            label="Bass (120Hz)"
+            info="Low-shelf warm sub punch (-15 to +15 dB)."
+            value={mk.eq_low_db ?? 0}
+            defaultValue={0}
+            min={-15}
+            max={15}
+            step={0.5}
+            suffix=" dB"
+            bipolar
+            onChange={(v) =>
+              dispatch({ command: "set_clip_audio", clip_id: clip.id, eq_low_db: v })
+            }
+          />
+          <StudioSlider
+            label="Mid (1kHz)"
+            info="Midrange vocal clarity or room cut (-15 to +15 dB)."
+            value={mk.eq_mid_db ?? 0}
+            defaultValue={0}
+            min={-15}
+            max={15}
+            step={0.5}
+            suffix=" dB"
+            bipolar
+            onChange={(v) =>
+              dispatch({ command: "set_clip_audio", clip_id: clip.id, eq_mid_db: v })
+            }
+          />
+          <StudioSlider
+            label="Treble (6kHz)"
+            info="High-shelf air and sparkle (-15 to +15 dB)."
+            value={mk.eq_high_db ?? 0}
+            defaultValue={0}
+            min={-15}
+            max={15}
+            step={0.5}
+            suffix=" dB"
+            bipolar
+            onChange={(v) =>
+              dispatch({ command: "set_clip_audio", clip_id: clip.id, eq_high_db: v })
+            }
+          />
+          <div className="flex items-center gap-1.5 pt-1">
+            <button
+              type="button"
+              disabled={smartBusy !== null}
+              onClick={() => runAutoDuck(clip, 0.25)}
+              className="flex-1 h-8 px-2.5 rounded-[7px] bg-[var(--bg-elevated)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] disabled:opacity-40 border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-primary)] transition-colors"
+            >
+              {smartBusy === "duck" ? "Ducking..." : "Auto-Duck Under Speech"}
+            </button>
+            {mk.duck_regions && mk.duck_regions.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  dispatch({ command: "set_clip_audio", clip_id: clip.id, duck_regions: [] })
+                }
+                className="h-8 px-2 rounded-[7px] bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                Clear ({mk.duck_regions.length})
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-[var(--border-subtle)] space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Speed &amp; Ramps
+            </span>
+            <button
+              type="button"
+              onClick={() => setKeepDurationOnSpeed(!keepDurationOnSpeed)}
+              className={`px-2 py-0.5 rounded-[5px] text-[10px] border transition-colors ${
+                keepDurationOnSpeed
+                  ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
+                  : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-muted)]"
+              }`}
+              title="Lock clip slot length on the timeline when retiming so downstream beat cuts never shift."
+            >
+              {keepDurationOnSpeed ? "Slot Locked (Beat Safe)" : "Ripple Shift"}
+            </button>
+          </div>
           <StudioSlider
             label="Playback Speed"
             info="Retimes video and pitch-corrected audio from 0.25x slow-motion up to 4.00x timelapse."
@@ -1380,8 +1678,55 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
             max={4}
             step={0.05}
             suffix="x"
-            onChange={(v) => dispatch({ command: "set_clip_speed", clip_id: clip.id, speed: v })}
+            onChange={(v) =>
+              dispatch({
+                command: "set_clip_speed",
+                clip_id: clip.id,
+                speed: v,
+                keep_duration: keepDurationOnSpeed,
+              })
+            }
           />
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+              <span>Speed Ramp Curve</span>
+              {mk.speed_points && mk.speed_points.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    dispatch({
+                      command: "set_clip_speed_ramp",
+                      clip_id: clip.id,
+                      points: [],
+                      keep_duration: keepDurationOnSpeed,
+                    })
+                  }
+                  className="text-[10px] text-[var(--text-muted)] hover:text-[#F08080]"
+                >
+                  Clear Ramp
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {SPEED_RAMP_PRESETS.map((pr) => (
+                <button
+                  key={pr.name}
+                  type="button"
+                  onClick={() =>
+                    dispatch({
+                      command: "set_clip_speed_ramp",
+                      clip_id: clip.id,
+                      points: pr.points,
+                      keep_duration: keepDurationOnSpeed,
+                    })
+                  }
+                  className="h-7 px-1.5 rounded-[6px] bg-[var(--bg-base)] hover:bg-[var(--lavender-soft)] hover:text-[var(--lavender)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--text-secondary)] transition-colors truncate"
+                >
+                  {pr.name}
+                </button>
+              ))}
+            </div>
+          </div>
           <button
             type="button"
             onClick={() =>
@@ -1390,6 +1735,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
                 clip_id: clip.id,
                 speed: mk.speed,
                 reversed: !mk.reversed,
+                keep_duration: keepDurationOnSpeed,
               })
             }
             className={`w-full h-8 rounded-[7px] text-xs font-medium border transition-colors ${
@@ -1490,13 +1836,61 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
             <InfoTip title="Text Content" description="Supports multi-line titles and captions rendered cleanly at full export resolution." />
           </div>
           <textarea
-            rows={3}
+            rows={2}
             value={tk.content}
             onChange={(e) =>
               dispatch({ command: "update_text_clip", clip_id: clip.id, content: e.target.value })
             }
             className="w-full bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-[7px] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-border)] focus:outline-none"
           />
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label className="text-[11.5px] text-[var(--text-secondary)]">Subtitle / Secondary Line</label>
+          </div>
+          <input
+            type="text"
+            value={tk.subtitle ?? ""}
+            placeholder="Optional kicker or location..."
+            onChange={(e) =>
+              dispatch({
+                command: "update_text_clip",
+                clip_id: clip.id,
+                subtitle: e.target.value ? e.target.value : null,
+              })
+            }
+            className="w-full h-8 bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-[7px] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-border)] focus:outline-none"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <label className="text-[11.5px] text-[var(--text-secondary)] block">Layout Template</label>
+          <div className="grid grid-cols-3 gap-1">
+            {TITLE_TEMPLATES.map((t) => {
+              const cur = (tk.template_id || "none") === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() =>
+                    dispatch({
+                      command: "update_text_clip",
+                      clip_id: clip.id,
+                      template_id: t.id === "none" ? null : t.id,
+                    })
+                  }
+                  className={`py-1.5 px-1.5 rounded-[6px] text-[10.5px] border truncate transition-colors ${
+                    cur
+                      ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
+                      : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="space-y-1.5">
@@ -1563,6 +1957,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
         />
 
         <StudioSlider
+          label="Letter Tracking"
+          info="Adjusts character spacing for sleek cinema credits and editorial titles."
+          value={tk.letter_spacing ?? 0}
+          defaultValue={0}
+          min={-4}
+          max={36}
+          step={0.5}
+          suffix="px"
+          onChange={(v) =>
+            dispatch({ command: "update_text_clip", clip_id: clip.id, letter_spacing: v })
+          }
+        />
+
+        <StudioSlider
           label="Outline Stroke"
           info="Adds a crisp dark outline around lettering for legibility over bright footage."
           value={tk.stroke_width || 0}
@@ -1576,9 +1984,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
           }
         />
 
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-3 gap-2">
           <div className="space-y-1">
-            <label className="text-[11.5px] text-[var(--text-secondary)] block">Text Color</label>
+            <label className="text-[11px] text-[var(--text-secondary)] block">Text Color</label>
             <input
               type="color"
               value={tk.color}
@@ -1589,7 +1997,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
             />
           </div>
           <div className="space-y-1">
-            <label className="text-[11.5px] text-[var(--text-secondary)] block">Backdrop Pill</label>
+            <label className="text-[11px] text-[var(--text-secondary)] block">Accent Color</label>
+            <input
+              type="color"
+              value={tk.accent_color || "#F5C77A"}
+              onChange={(e) =>
+                dispatch({
+                  command: "update_text_clip",
+                  clip_id: clip.id,
+                  accent_color: e.target.value,
+                })
+              }
+              className="w-full h-8 bg-[var(--bg-base)] border border-[var(--border-subtle)] rounded-[7px] cursor-pointer"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[11px] text-[var(--text-secondary)] block">Backdrop</label>
             <button
               type="button"
               onClick={() =>
@@ -1599,13 +2022,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
                   bg_color: tk.bg_color ? null : "rgba(11,12,15,0.78)",
                 })
               }
-              className={`w-full h-8 rounded-[7px] text-xs font-medium border transition-colors ${
+              className={`w-full h-8 rounded-[7px] text-[11px] font-medium border transition-colors ${
                 tk.bg_color
                   ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]"
                   : "bg-[var(--bg-base)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
               }`}
             >
-              {tk.bg_color ? "Enabled" : "Off"}
+              {tk.bg_color ? "On" : "Off"}
             </button>
           </div>
         </div>
@@ -1847,6 +2270,36 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ onJumpToTime }) 
                   {mediaTab === "keymask" && renderChromaAndMask(selectedClip)}
                   {mediaTab === "transition" && renderTransitionControls(selectedClip)}
                   {mediaTab === "audio" && renderAudioAndSpeed(selectedClip)}
+                </>
+              )}
+
+              {selectedClip.kind.type === "adjustment" && (
+                <>
+                  <div className="grid grid-cols-3 gap-1 bg-[var(--bg-base)] p-1 rounded-[10px] border border-[var(--border-subtle)]">
+                    {(["color", "keymask", "transform"] as const).map((tid) => {
+                      const t = mediaTabs.find((m) => m.id === tid)!;
+                      const active = (mediaTab === "color" || mediaTab === "keymask" || mediaTab === "transform" ? mediaTab : "color") === tid;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setMediaTab(t.id)}
+                          className={`py-1.5 rounded-[7px] text-[10.5px] font-medium flex flex-col items-center gap-0.5 transition-colors ${
+                            active
+                              ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <span className={active ? "text-[var(--accent)]" : ""}>{t.icon}</span>
+                          <span>{t.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {(mediaTab === "color" || (mediaTab !== "keymask" && mediaTab !== "transform")) &&
+                    renderColorAndLut(selectedClip)}
+                  {mediaTab === "keymask" && renderChromaAndMask(selectedClip)}
+                  {mediaTab === "transform" && renderTransformControls(selectedClip)}
                 </>
               )}
 

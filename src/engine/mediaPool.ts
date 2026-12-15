@@ -1,6 +1,13 @@
 import { mediaUrl } from "../api";
-import type { Clip, MediaAsset, ProjectState } from "../types";
+import type { Clip, MediaAsset, ProjectState, SpeedPoint } from "../types";
 import { getActiveTransitionIncomingIds } from "./transitions";
+
+interface EqChain {
+  source: MediaElementAudioSourceNode;
+  low: BiquadFilterNode;
+  mid: BiquadFilterNode;
+  high: BiquadFilterNode;
+}
 
 interface ManagedMedia {
   clipId: string;
@@ -10,16 +17,85 @@ interface ManagedMedia {
   isVideo: boolean;
   seeking: boolean;
   pendingTime: number | null;
+  eqChain?: EqChain;
+}
+
+export function evaluateInstantClipSpeed(clip: Clip, localSec: number): number {
+  if (clip.kind.type !== "media") return 1;
+  const base = Math.max(0.1, Math.min(10.0, clip.kind.speed || 1));
+  const pts = clip.kind.speed_points;
+  if (!pts || pts.length === 0 || clip.duration_sec <= 0.001) return base;
+  const sorted = [...pts].sort((a, b) => a.time_norm - b.time_norm);
+  const u = Math.max(0, Math.min(1, localSec / clip.duration_sec));
+  if (u <= sorted[0].time_norm) return Math.max(0.1, Math.min(8.0, sorted[0].speed));
+  const last = sorted[sorted.length - 1];
+  if (u >= last.time_norm) return Math.max(0.1, Math.min(8.0, last.speed));
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (u >= a.time_norm && u <= b.time_norm) {
+      const span = Math.max(0.0001, b.time_norm - a.time_norm);
+      const t = (u - a.time_norm) / span;
+      // Smooth cosine interpolation for buttery speed transitions
+      const sm = 0.5 - 0.5 * Math.cos(t * Math.PI);
+      return Math.max(0.1, Math.min(8.0, a.speed + (b.speed - a.speed) * sm));
+    }
+  }
+  return base;
+}
+
+function integrateSpeedRampOffset(pts: SpeedPoint[], durationSec: number, localSec: number): number {
+  const sorted = [...pts].sort((a, b) => a.time_norm - b.time_norm);
+  const targetU = Math.max(0, Math.min(1, localSec / Math.max(0.001, durationSec)));
+  if (sorted.length === 1) {
+    return targetU * durationSec * Math.max(0.1, Math.min(8.0, sorted[0].speed));
+  }
+
+  // Build augmented knot list spanning [0..1]
+  const knots: SpeedPoint[] = [];
+  if (sorted[0].time_norm > 0) {
+    knots.push({ time_norm: 0, speed: sorted[0].speed });
+  }
+  for (const p of sorted) {
+    knots.push({
+      time_norm: Math.max(0, Math.min(1, p.time_norm)),
+      speed: Math.max(0.1, Math.min(8.0, p.speed)),
+    });
+  }
+  if (knots[knots.length - 1].time_norm < 1) {
+    knots.push({ time_norm: 1, speed: knots[knots.length - 1].speed });
+  }
+
+  let area = 0;
+  for (let i = 0; i < knots.length - 1; i++) {
+    const a = knots[i];
+    const b = knots[i + 1];
+    if (targetU <= a.time_norm) break;
+    const endU = Math.min(targetU, b.time_norm);
+    const du = Math.max(0, endU - a.time_norm);
+    const segSpan = Math.max(0.00001, b.time_norm - a.time_norm);
+    const frac = du / segSpan;
+    const endSpeed = a.speed + (b.speed - a.speed) * frac;
+    area += du * 0.5 * (a.speed + endSpeed);
+  }
+  return area * durationSec;
 }
 
 export function computeClipMediaTime(clip: Clip, asset: MediaAsset, timelineSec: number): number {
   if (clip.kind.type !== "media") return 0;
   const local = Math.max(0, Math.min(clip.duration_sec, timelineSec - clip.start_sec));
+  const pts = clip.kind.speed_points;
+  const hasRamp = Boolean(pts && pts.length > 0);
   const speed = Math.max(0.1, Math.min(10.0, clip.kind.speed || 1));
-  const rawOffset = local * speed;
+  const rawOffset = hasRamp
+    ? integrateSpeedRampOffset(pts!, clip.duration_sec, local)
+    : local * speed;
+  const totalOffset = hasRamp
+    ? integrateSpeedRampOffset(pts!, clip.duration_sec, clip.duration_sec)
+    : clip.duration_sec * speed;
   const maxSrc = Math.max(0.05, asset.duration_sec - 0.02);
   if (clip.kind.reversed) {
-    const endPos = Math.min(maxSrc, clip.kind.source_start_sec + clip.duration_sec * speed);
+    const endPos = Math.min(maxSrc, clip.kind.source_start_sec + totalOffset);
     return Math.max(0, Math.min(maxSrc, endPos - rawOffset));
   }
   return Math.max(0, Math.min(maxSrc, clip.kind.source_start_sec + rawOffset));
@@ -40,6 +116,25 @@ export function computeClipVolume(clip: Clip, timelineSec: number): number {
   if (fo > 0.01 && clip.duration_sec - local < fo) {
     env = Math.min(env, Math.max(0, clip.duration_sec - local) / fo);
   }
+
+  // Smooth auto-ducking envelope (140ms attack/release ramp)
+  const ducks = clip.kind.duck_regions;
+  if (ducks && ducks.length > 0) {
+    const ramp = 0.14;
+    for (const d of ducks) {
+      if (local >= d.start_sec - ramp && local <= d.end_sec + ramp) {
+        let w = 1;
+        if (local < d.start_sec) {
+          w = Math.max(0, (local - (d.start_sec - ramp)) / ramp);
+        } else if (local > d.end_sec) {
+          w = Math.max(0, (d.end_sec + ramp - local) / ramp);
+        }
+        const duckFactor = 1 - w * (1 - Math.max(0, Math.min(1, d.gain)));
+        env = Math.min(env, duckFactor);
+      }
+    }
+  }
+
   return Math.max(0, Math.min(1, base * env));
 }
 
@@ -56,9 +151,52 @@ export class MediaPool {
   private images = new Map<string, HTMLImageElement>();
   private onFrameReady: () => void;
   private useProxy = false;
+  private audioCtx: AudioContext | null = null;
 
   constructor(onFrameReady: () => void) {
     this.onFrameReady = onFrameReady;
+  }
+
+  private applyEqIfNeeded(managed: ManagedMedia, clip: Clip) {
+    if (clip.kind.type !== "media") return;
+    const lowDb = clip.kind.eq_low_db ?? 0;
+    const midDb = clip.kind.eq_mid_db ?? 0;
+    const highDb = clip.kind.eq_high_db ?? 0;
+    const hasEq = Math.abs(lowDb) > 0.05 || Math.abs(midDb) > 0.05 || Math.abs(highDb) > 0.05;
+    if (!hasEq && !managed.eqChain) return;
+
+    try {
+      if (!this.audioCtx) {
+        this.audioCtx = new AudioContext();
+      }
+      if (this.audioCtx.state === "suspended") {
+        this.audioCtx.resume().catch(() => {});
+      }
+      if (!managed.eqChain) {
+        const ctx = this.audioCtx;
+        const source = ctx.createMediaElementSource(managed.element);
+        const low = ctx.createBiquadFilter();
+        low.type = "lowshelf";
+        low.frequency.value = 120;
+        const mid = ctx.createBiquadFilter();
+        mid.type = "peaking";
+        mid.frequency.value = 1000;
+        mid.Q.value = 1.0;
+        const high = ctx.createBiquadFilter();
+        high.type = "highshelf";
+        high.frequency.value = 6000;
+        source.connect(low);
+        low.connect(mid);
+        mid.connect(high);
+        high.connect(ctx.destination);
+        managed.eqChain = { source, low, mid, high };
+      }
+      managed.eqChain.low.gain.value = lowDb;
+      managed.eqChain.mid.gain.value = midDb;
+      managed.eqChain.high.gain.value = highDb;
+    } catch {
+      // Ignore WebAudio context errors in headless environments
+    }
   }
 
   public setUseProxy(enabled: boolean) {
@@ -230,12 +368,17 @@ export class MediaPool {
 
       const sampleSec = Math.max(playheadSec, clip.start_sec);
       const targetSec = computeClipMediaTime(clip, asset, sampleSec);
-      const rate = Math.max(0.25, Math.min(4.0, clip.kind.speed || 1));
+      const localSec = Math.max(0, sampleSec - clip.start_sec);
+      const instantSpd = evaluateInstantClipSpeed(clip, localSec);
+      const rate = Math.max(0.25, Math.min(4.0, instantSpd));
 
       if (isPlaying && !clip.kind.reversed) {
         const vol = track?.muted ? 0 : computeClipVolume(clip, playheadSec);
         el.muted = !asset.has_audio || vol <= 0.004;
         el.volume = vol;
+        if (!el.muted) {
+          this.applyEqIfNeeded(managed, clip);
+        }
         const drift = Math.abs((el.currentTime || 0) - targetSec);
         if (drift > 0.25 && !managed.seeking) {
           this.issueCoalescedSeek(managed, targetSec);
@@ -319,6 +462,8 @@ export class MediaPool {
 
       const asset = assetById.get(clip.kind.asset_id);
       if (!asset) continue;
+      const hasRamp = Boolean(clip.kind.speed_points && clip.kind.speed_points.length > 0);
+      if (hasRamp) continue; // Speed-ramped clips follow playheadClock directly to prevent non-linear clock jitter
       const spd = Math.max(0.1, Math.min(10.0, clip.kind.speed || 1));
       const derived = clip.start_sec + ((el.currentTime || 0) - clip.kind.source_start_sec) / spd;
       if (!Number.isFinite(derived) || Math.abs(derived - fallbackSec) > 0.35) continue;

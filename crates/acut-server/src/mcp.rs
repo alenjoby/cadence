@@ -1,7 +1,9 @@
 use crate::runtime::{AppRuntime, StateEnvelope};
+use crate::sfx::SFX_IDS;
 use acut_core::{
-    Actor, ChromaKey, ClipKind, ColorGrade, Command, DispatchResult, Keyframe, LocalAdjustment,
-    MaskConfig, MaskGeometry, ProjectState, TrackKind, TransitionSpec,
+    default_luma_curve, Actor, ChromaKey, ClipKind, ColorGrade, Command, DispatchResult,
+    DuckRegion, Keyframe, LocalAdjustment, MaskConfig, MaskGeometry, ProjectState, SpeedPoint,
+    TrackKind, TransitionSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -155,7 +157,7 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "clip_id": { "type": "string" },
                     "asset_id": { "type": "string" },
-                    "category": { "type": "string", "enum": ["all", "effects", "transitions", "filters", "masks"] },
+                    "category": { "type": "string", "enum": ["all", "effects", "transitions", "filters", "masks", "sfx", "templates"] },
                     "time_sec": { "type": "number" },
                     "max_width": { "type": "integer", "description": "Default 512" },
                     "cols": { "type": "integer", "description": "Storyboard grid cols (default 3)" },
@@ -171,7 +173,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "timeline",
-            "description": "Execute one or many structural timeline/project ops in a single undoable batch. Each op uses 'op': add_media, add_text, add_effect, move, trim, split, delete, duplicate, remove_silences, add_track, track_state, set_playhead, set_zoom, select_clip, project_settings, undo, redo, undo_ai.",
+            "description": "Execute one or many structural timeline ops in 1 undoable batch: add_media, add_text, add_effect, add_adjustment, add_sfx, auto_duck, move, trim, split, delete, duplicate, remove_silences, add_track, track_state, set_playhead, set_zoom, select_clip, project_settings, undo, redo, undo_ai.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -184,11 +186,15 @@ pub fn mcp_tool_definitions() -> Value {
                             "properties": {
                                 "op": { "type": "string" },
                                 "clip_id": { "type": "string" },
+                                "speech_clip_id": { "type": "string" },
                                 "asset_id": { "type": "string" },
+                                "sfx_id": { "type": "string" },
                                 "track_id": { "type": "string" },
                                 "kind": { "type": "string" },
                                 "name": { "type": "string" },
                                 "content": { "type": "string" },
+                                "subtitle": { "type": "string" },
+                                "template_id": { "type": "string" },
                                 "effect_id": { "type": "string" },
                                 "start_sec": { "type": "number" },
                                 "duration_sec": { "type": "number" },
@@ -199,6 +205,8 @@ pub fn mcp_tool_definitions() -> Value {
                                 "sec": { "type": "number" },
                                 "px_per_sec": { "type": "number" },
                                 "intensity": { "type": "number" },
+                                "volume": { "type": "number" },
+                                "duck_gain": { "type": "number" },
                                 "font_size": { "type": "number" },
                                 "color": { "type": "string" },
                                 "bg_color": { "type": "string" },
@@ -220,19 +228,21 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "style",
-            "description": "Style clips cleanly with sparse patches: transform, color (all 18 tone/LUT fields), filter preset, audio, speed, transition, chroma_key, crop_mask, text, effect, or keyframes. Pass 'edits' array for batching or top-level 'clip_id' + patch fields for a single clip.",
+            "description": "Style clips (including adjustment layers) with sparse patches: transform (x/y normalized -1..1, scale, motion_blur 0..1), color (18 tone sliders, lift/gamma/gain [r,g,b] -0.5..0.5, luma_curve [y0..y4] 0..1), hsl (-1..1), filter, audio (volume, fades, eq_low_db/eq_mid_db/eq_high_db), speed + keep_duration, speed_ramp [{time_norm,speed}], transition, chroma_key, crop_mask, text (subtitle, template_id, accent_color, letter_spacing), effect, or keyframe.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "clip_id": { "type": "string" },
                     "transform": { "type": "object" },
                     "color": { "type": "object" },
-                    "hsl": { "type": "object", "description": "8-channel HSL mixer: {red|orange|yellow|green|aqua|blue|purple|magenta: {hue?, sat?, lum?}}" },
+                    "hsl": { "type": "object", "description": "8-ch HSL (-1..1): {red|orange|yellow|green|aqua|blue|purple|magenta:{hue?,sat?,lum?}}" },
                     "filter": { "type": "object", "description": "{id, intensity?}" },
-                    "audio": { "type": "object", "description": "{volume?, fade_in_sec?, fade_out_sec?}" },
+                    "audio": { "type": "object", "description": "{volume?, fade_in_sec?, fade_out_sec?, eq_low_db?, eq_mid_db?, eq_high_db?}" },
                     "speed": { "type": "number" },
+                    "keep_duration": { "type": "boolean" },
+                    "speed_ramp": { "type": "array", "items": { "type": "object" } },
                     "reversed": { "type": "boolean" },
-                    "transition": { "type": "object", "description": "{transition_id, duration_sec?} or null to clear" },
+                    "transition": { "type": "object", "description": "{transition_id, duration_sec?} or null" },
                     "chroma_key": { "type": "object" },
                     "crop_mask": { "type": "object" },
                     "text": { "type": "object" },
@@ -264,12 +274,12 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "media_project",
-            "description": "Import local video/image/audio files, remove assets, or create/rename/save/load .cadence projects.",
+            "description": "Import local video/image/audio files, remove assets, create/rename/save/load .cadence projects, or render final GPU MP4 export.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["import", "remove_asset", "save", "load", "new_project", "rename"] },
+                    "action": { "type": "string", "enum": ["import", "remove_asset", "save", "load", "new_project", "rename", "export"] },
                     "path": { "type": "string" },
                     "add_to_timeline": { "type": "boolean" },
                     "track_id": { "type": "string" },
@@ -277,7 +287,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "name": { "type": "string" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
-                    "fps": { "type": "number" }
+                    "fps": { "type": "number" },
+                    "crf": { "type": "integer" }
                 }
             }
         }
@@ -395,6 +406,31 @@ fn sparse_color(c: &ColorGrade) -> Option<Value> {
     if !hsl_map.is_empty() {
         m.insert("hsl".into(), Value::Object(hsl_map));
     }
+    if c.lift.iter().any(|v| !near_zero(*v)) {
+        m.insert(
+            "lift".into(),
+            json!([round3(c.lift[0]), round3(c.lift[1]), round3(c.lift[2])]),
+        );
+    }
+    if c.gamma.iter().any(|v| !near_zero(*v)) {
+        m.insert(
+            "gamma".into(),
+            json!([round3(c.gamma[0]), round3(c.gamma[1]), round3(c.gamma[2])]),
+        );
+    }
+    if c.gain.iter().any(|v| !near_zero(*v)) {
+        m.insert(
+            "gain".into(),
+            json!([round3(c.gain[0]), round3(c.gain[1]), round3(c.gain[2])]),
+        );
+    }
+    let def_c = default_luma_curve();
+    if (0..5).any(|i| (c.luma_curve[i] - def_c[i]).abs() > 1e-3) {
+        m.insert(
+            "luma_curve".into(),
+            json!(c.luma_curve.iter().map(|v| round3(*v)).collect::<Vec<f64>>()),
+        );
+    }
     if m.is_empty() {
         None
     } else {
@@ -412,6 +448,7 @@ fn sparse_transform(t: &acut_core::Transform) -> Option<Value> {
     if t.flip_v { m.insert("flip_v".into(), json!(true)); }
     if (t.opacity - 1.0).abs() > 1e-4 { m.insert("opacity".into(), json!(round3(t.opacity))); }
     if t.blend_mode != "normal" { m.insert("blend".into(), json!(t.blend_mode)); }
+    if !near_zero(t.motion_blur) { m.insert("motion_blur".into(), json!(round3(t.motion_blur))); }
     if m.is_empty() { None } else { Some(Value::Object(m)) }
 }
 
@@ -428,10 +465,15 @@ fn serialize_sparse_clip(c: &acut_core::Clip) -> Value {
             asset_id,
             source_start_sec,
             speed,
+            speed_points,
             reversed,
             volume,
             fade_in_sec,
             fade_out_sec,
+            eq_low_db,
+            eq_mid_db,
+            eq_high_db,
+            duck_regions,
         } => {
             m.insert("type".into(), json!("media"));
             m.insert("asset".into(), json!(asset_id));
@@ -441,28 +483,56 @@ fn serialize_sparse_clip(c: &acut_core::Clip) -> Value {
             if (*speed - 1.0).abs() > 1e-3 {
                 m.insert("speed".into(), json!(round3(*speed)));
             }
+            if !speed_points.is_empty() {
+                m.insert("speed_ramp".into(), json!(speed_points.len()));
+            }
             if *reversed {
                 m.insert("reversed".into(), json!(true));
             }
-            if (*volume - 1.0).abs() > 1e-3 || *fade_in_sec > 1e-3 || *fade_out_sec > 1e-3 {
-                m.insert(
-                    "audio".into(),
-                    json!({
-                        "vol": round3(*volume),
-                        "fade_in": round3(*fade_in_sec),
-                        "fade_out": round3(*fade_out_sec)
-                    }),
-                );
+            if (*volume - 1.0).abs() > 1e-3
+                || *fade_in_sec > 1e-3
+                || *fade_out_sec > 1e-3
+                || !near_zero(*eq_low_db)
+                || !near_zero(*eq_mid_db)
+                || !near_zero(*eq_high_db)
+                || !duck_regions.is_empty()
+            {
+                let mut am = Map::new();
+                am.insert("vol".into(), json!(round3(*volume)));
+                if *fade_in_sec > 1e-3 { am.insert("fade_in".into(), json!(round3(*fade_in_sec))); }
+                if *fade_out_sec > 1e-3 { am.insert("fade_out".into(), json!(round3(*fade_out_sec))); }
+                if !near_zero(*eq_low_db) || !near_zero(*eq_mid_db) || !near_zero(*eq_high_db) {
+                    am.insert(
+                        "eq".into(),
+                        json!([round3(*eq_low_db), round3(*eq_mid_db), round3(*eq_high_db)]),
+                    );
+                }
+                if !duck_regions.is_empty() {
+                    am.insert("ducked_spans".into(), json!(duck_regions.len()));
+                }
+                m.insert("audio".into(), Value::Object(am));
             }
         }
         ClipKind::Text {
             content,
+            subtitle,
+            template_id,
             animation,
             font_size,
             ..
         } => {
             m.insert("type".into(), json!("text"));
             m.insert("text".into(), json!(content));
+            if let Some(ref sub) = subtitle {
+                if !sub.is_empty() {
+                    m.insert("subtitle".into(), json!(sub));
+                }
+            }
+            if let Some(ref tmpl) = template_id {
+                if !tmpl.is_empty() && tmpl != "none" {
+                    m.insert("template".into(), json!(tmpl));
+                }
+            }
             m.insert("font_size".into(), json!(round3(*font_size)));
             if animation != "none" {
                 m.insert("anim".into(), json!(animation));
@@ -476,6 +546,9 @@ fn serialize_sparse_clip(c: &acut_core::Clip) -> Value {
             m.insert("type".into(), json!("effect"));
             m.insert("effect_id".into(), json!(effect_id));
             m.insert("intensity".into(), json!(round3(*intensity)));
+        }
+        ClipKind::Adjustment {} => {
+            m.insert("type".into(), json!("adjustment"));
         }
     }
 
@@ -930,6 +1003,22 @@ async fn handle_inspect(runtime: &AppRuntime, args: &Value) -> Value {
                     json!(["radial_gradient", "linear_gradient", "luminance_range", "color_range"]),
                 );
             }
+            if cat == "all" || cat == "sfx" {
+                m.insert("sfx".into(), json!(SFX_IDS));
+            }
+            if cat == "all" || cat == "templates" {
+                m.insert(
+                    "title_templates".into(),
+                    json!([
+                        "none",
+                        "cinema_lower_third",
+                        "editorial_split",
+                        "minimal_chapter",
+                        "glass_badge",
+                        "accent_bracket"
+                    ]),
+                );
+            }
             tool_text_ok(Value::Object(m))
         }
         "log" => {
@@ -1129,7 +1218,57 @@ async fn handle_timeline(runtime: &AppRuntime, ai_actor: Actor, args: &Value) ->
                     Err(e) => tool_text_err(e.to_string()),
                 };
             }
+            "add_sfx" => {
+                let sfx_id = first.get("sfx_id").and_then(|v| v.as_str()).unwrap_or("whoosh_fast");
+                let start_sec = first.get("start_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let track_id = first.get("track_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let volume = first.get("volume").and_then(|v| v.as_f64());
+                return match runtime
+                    .add_builtin_sfx(ai_actor, sfx_id, start_sec, track_id, volume)
+                    .await
+                {
+                    Ok((asset, res)) => {
+                        let mut r = compact_receipt(&res);
+                        r["sfx_asset_id"] = json!(asset.id);
+                        tool_text_ok(r)
+                    }
+                    Err(e) => tool_text_err(e),
+                };
+            }
+            "auto_duck" => {
+                let music_clip_id = first.get("clip_id").and_then(|v| v.as_str()).unwrap_or("");
+                let speech_clip_id = first.get("speech_clip_id").and_then(|v| v.as_str());
+                let duck_gain = first.get("duck_gain").and_then(|v| v.as_f64()).unwrap_or(0.25);
+                let noise_db = first.get("noise_db").and_then(|v| v.as_f64()).unwrap_or(-35.0);
+                return match runtime
+                    .auto_duck_music(ai_actor, music_clip_id, speech_clip_id, duck_gain, noise_db)
+                    .await
+                {
+                    Ok((count, res)) => {
+                        let mut r = compact_receipt(&res);
+                        r["duck_regions"] = json!(count);
+                        tool_text_ok(r)
+                    }
+                    Err(e) => tool_text_err(e),
+                };
+            }
             _ => {}
+        }
+    }
+
+    // Also allow multiple add_sfx ops inside a multi-op timeline batch by pre-registering SFX WAVs
+    for item in &ops {
+        if item.get("op").and_then(|v| v.as_str()) == Some("add_sfx") {
+            let sfx_id = item.get("sfx_id").and_then(|v| v.as_str()).unwrap_or("whoosh_fast");
+            let start_sec = item.get("start_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let track_id = item.get("track_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let volume = item.get("volume").and_then(|v| v.as_f64());
+            if let Err(e) = runtime
+                .add_builtin_sfx(ai_actor.clone(), sfx_id, start_sec, track_id, volume)
+                .await
+            {
+                return tool_text_err(e);
+            }
         }
     }
 
@@ -1172,6 +1311,9 @@ async fn handle_timeline(runtime: &AppRuntime, ai_actor: Actor, args: &Value) ->
                     name: item.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 });
             }
+            "add_sfx" => {
+                // Already handled above via runtime.add_builtin_sfx
+            }
             "add_text" => {
                 let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("Title");
                 let start_sec = item.get("start_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -1186,6 +1328,19 @@ async fn handle_timeline(runtime: &AppRuntime, ai_actor: Actor, args: &Value) ->
                     content: content.to_string(),
                     start_sec,
                     duration_sec,
+                    subtitle: item
+                        .get("subtitle")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    template_id: item
+                        .get("template_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    accent_color: item
+                        .get("accent_color")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    letter_spacing: item.get("letter_spacing").and_then(|v| v.as_f64()),
                     font_size: item.get("font_size").and_then(|v| v.as_f64()),
                     color: item.get("color").and_then(|v| v.as_str()).map(|s| s.to_string()),
                     bg_color: item
@@ -1196,6 +1351,26 @@ async fn handle_timeline(runtime: &AppRuntime, ai_actor: Actor, args: &Value) ->
                         .get("animation")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
+                });
+            }
+            "add_adjustment" => {
+                let start_sec = item.get("start_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let default_dur = snap.total_duration_sec().max(5.0);
+                let duration_sec = item
+                    .get("duration_sec")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(default_dur);
+                let track_id = item
+                    .get("track_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("track_effect_1")
+                    .to_string();
+                let name = item.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                cmds.push(Command::AddAdjustmentClip {
+                    track_id,
+                    start_sec,
+                    duration_sec,
+                    name,
                 });
             }
             "add_effect" => {
@@ -1406,6 +1581,7 @@ fn build_style_commands_for_clip(
     snap: &ProjectState,
     item: &Value,
     cmds: &mut Vec<Command>,
+    style_notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let clip_id = item
         .get("clip_id")
@@ -1418,13 +1594,32 @@ fn build_style_commands_for_clip(
 
     if let Some(tr_obj) = item.get("transform").and_then(|v| v.as_object()) {
         let mut tr = clip.transform.clone();
-        if let Some(v) = tr_obj.get("x").and_then(|v| v.as_f64()) { tr.x = v; }
-        if let Some(v) = tr_obj.get("y").and_then(|v| v.as_f64()) { tr.y = v; }
+        if let Some(v) = tr_obj.get("x").and_then(|v| v.as_f64()) {
+            if v.abs() > 2.0 {
+                style_notes.push(format!(
+                    "clip '{}' transform.x={:.1} exceeds normalized -1..1 viewport range (0=center, -0.5=left, +0.5=right)",
+                    clip_id, v
+                ));
+            }
+            tr.x = v;
+        }
+        if let Some(v) = tr_obj.get("y").and_then(|v| v.as_f64()) {
+            if v.abs() > 2.0 {
+                style_notes.push(format!(
+                    "clip '{}' transform.y={:.1} exceeds normalized -1..1 viewport range (0=center, -0.35=upper third, +0.35=lower third)",
+                    clip_id, v
+                ));
+            }
+            tr.y = v;
+        }
         if let Some(v) = tr_obj.get("scale").and_then(|v| v.as_f64()) { tr.scale = v; }
         if let Some(v) = tr_obj.get("rotation_deg").and_then(|v| v.as_f64()) { tr.rotation_deg = v; }
         if let Some(v) = tr_obj.get("flip_h").and_then(|v| v.as_bool()) { tr.flip_h = v; }
         if let Some(v) = tr_obj.get("flip_v").and_then(|v| v.as_bool()) { tr.flip_v = v; }
         if let Some(v) = tr_obj.get("opacity").and_then(|v| v.as_f64()) { tr.opacity = v; }
+        if let Some(v) = tr_obj.get("motion_blur").and_then(|v| v.as_f64()) {
+            tr.motion_blur = v.clamp(0.0, 1.0);
+        }
         if let Some(v) = tr_obj.get("blend_mode").and_then(|v| v.as_str()) {
             tr.blend_mode = v.to_string();
         }
@@ -1436,17 +1631,26 @@ fn build_style_commands_for_clip(
 
     if item.get("color").is_some() || item.get("filter").is_some() || item.get("hsl").is_some() {
         let mut col = clip.color.clone();
-        let merge_hsl_obj = |hsl: &mut acut_core::HslMixer, ho: &Map<String, Value>| {
-            let patch_ch = |ch: &mut acut_core::HslAdjust, key: &str| {
+        let mut auto_scaled_hsl = false;
+        let norm_hsl_val = |raw: f64, scaled: &mut bool| -> f64 {
+            if raw.abs() > 1.0 && raw.abs() <= 100.0 {
+                *scaled = true;
+                (raw / 100.0).clamp(-1.0, 1.0)
+            } else {
+                raw.clamp(-1.0, 1.0)
+            }
+        };
+        let mut merge_hsl_obj = |hsl: &mut acut_core::HslMixer, ho: &Map<String, Value>| {
+            let mut patch_ch = |ch: &mut acut_core::HslAdjust, key: &str| {
                 if let Some(o) = ho.get(key).and_then(|v| v.as_object()) {
                     if let Some(v) = o.get("hue").or_else(|| o.get("h")).and_then(|v| v.as_f64()) {
-                        ch.hue = v.clamp(-1.0, 1.0);
+                        ch.hue = norm_hsl_val(v, &mut auto_scaled_hsl);
                     }
                     if let Some(v) = o.get("sat").or_else(|| o.get("s")).and_then(|v| v.as_f64()) {
-                        ch.sat = v.clamp(-1.0, 1.0);
+                        ch.sat = norm_hsl_val(v, &mut auto_scaled_hsl);
                     }
                     if let Some(v) = o.get("lum").or_else(|| o.get("l")).and_then(|v| v.as_f64()) {
-                        ch.lum = v.clamp(-1.0, 1.0);
+                        ch.lum = norm_hsl_val(v, &mut auto_scaled_hsl);
                     }
                 }
             };
@@ -1465,6 +1669,25 @@ fn build_style_commands_for_clip(
         if let Some(co) = item.get("color").and_then(|v| v.as_object()) {
             if let Some(ho) = co.get("hsl").and_then(|v| v.as_object()) {
                 merge_hsl_obj(&mut col.hsl, ho);
+            }
+            let parse_rgb3 = |val: Option<&Value>, cur: &mut [f64; 3]| {
+                if let Some(arr) = val.and_then(|v| v.as_array()) {
+                    for i in 0..3.min(arr.len()) {
+                        if let Some(f) = arr[i].as_f64() {
+                            cur[i] = f.clamp(-0.5, 0.5);
+                        }
+                    }
+                }
+            };
+            parse_rgb3(co.get("lift"), &mut col.lift);
+            parse_rgb3(co.get("gamma"), &mut col.gamma);
+            parse_rgb3(co.get("gain"), &mut col.gain);
+            if let Some(arr) = co.get("luma_curve").and_then(|v| v.as_array()) {
+                for i in 0..5.min(arr.len()) {
+                    if let Some(f) = arr[i].as_f64() {
+                        col.luma_curve[i] = f.clamp(0.0, 1.0);
+                    }
+                }
             }
             if let Some(v) = co.get("brightness").and_then(|v| v.as_f64()) { col.brightness = v; }
             if let Some(v) = co.get("contrast").and_then(|v| v.as_f64()) { col.contrast = v; }
@@ -1520,6 +1743,12 @@ fn build_style_commands_for_clip(
                 col.lut_intensity = fint.unwrap_or(0.85).clamp(0.0, 1.0);
             }
         }
+        if auto_scaled_hsl {
+            style_notes.push(format!(
+                "auto-normalized percentage HSL values (>1.0) on '{}' into -1.0..1.0 range",
+                clip_id
+            ));
+        }
         cmds.push(Command::SetClipColor {
             clip_id: clip_id.to_string(),
             color: col,
@@ -1532,11 +1761,26 @@ fn build_style_commands_for_clip(
         } else {
             ao.get("volume").and_then(|v| v.as_f64())
         };
+        let duck_regions = ao.get("duck_regions").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    Some(DuckRegion {
+                        start_sec: r.get("start_sec")?.as_f64()?,
+                        end_sec: r.get("end_sec")?.as_f64()?,
+                        gain: r.get("gain").and_then(|v| v.as_f64()).unwrap_or(0.25),
+                    })
+                })
+                .collect::<Vec<DuckRegion>>()
+        });
         cmds.push(Command::SetClipAudio {
             clip_id: clip_id.to_string(),
             volume,
             fade_in_sec: ao.get("fade_in_sec").and_then(|v| v.as_f64()),
             fade_out_sec: ao.get("fade_out_sec").and_then(|v| v.as_f64()),
+            eq_low_db: ao.get("eq_low_db").and_then(|v| v.as_f64()),
+            eq_mid_db: ao.get("eq_mid_db").and_then(|v| v.as_f64()),
+            eq_high_db: ao.get("eq_high_db").and_then(|v| v.as_f64()),
+            duck_regions,
         });
     }
 
@@ -1545,6 +1789,32 @@ fn build_style_commands_for_clip(
             clip_id: clip_id.to_string(),
             speed: spd,
             reversed: item.get("reversed").and_then(|v| v.as_bool()),
+            keep_duration: item.get("keep_duration").and_then(|v| v.as_bool()),
+        });
+    }
+
+    if let Some(ramp_arr) = item.get("speed_ramp").and_then(|v| v.as_array()) {
+        let points: Vec<SpeedPoint> = ramp_arr
+            .iter()
+            .filter_map(|p| {
+                let tn = p
+                    .get("time_norm")
+                    .or_else(|| p.get("t"))
+                    .and_then(|v| v.as_f64())?;
+                let sp = p
+                    .get("speed")
+                    .or_else(|| p.get("s"))
+                    .and_then(|v| v.as_f64())?;
+                Some(SpeedPoint {
+                    time_norm: tn,
+                    speed: sp,
+                })
+            })
+            .collect();
+        cmds.push(Command::SetClipSpeedRamp {
+            clip_id: clip_id.to_string(),
+            points,
+            keep_duration: item.get("keep_duration").and_then(|v| v.as_bool()),
         });
     }
 
@@ -1638,9 +1908,29 @@ fn build_style_commands_for_clip(
         } else {
             None
         };
+        let parse_opt_str = |key: &str| -> Option<Option<String>> {
+            tx_obj.get(key).map(|raw| {
+                if raw.is_null() || raw.as_str() == Some("none") || raw.as_str() == Some("") {
+                    None
+                } else {
+                    raw.as_str().map(|s| s.to_string())
+                }
+            })
+        };
+        let letter_spacing = tx_obj.get("letter_spacing").map(|raw| {
+            if raw.is_null() {
+                None
+            } else {
+                raw.as_f64()
+            }
+        });
         cmds.push(Command::UpdateTextClip {
             clip_id: clip_id.to_string(),
             content: tx_obj.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            subtitle: parse_opt_str("subtitle"),
+            template_id: parse_opt_str("template_id"),
+            accent_color: parse_opt_str("accent_color"),
+            letter_spacing,
             font_family: tx_obj.get("font_family").and_then(|v| v.as_str()).map(|s| s.to_string()),
             font_size: tx_obj.get("font_size").and_then(|v| v.as_f64()),
             color: tx_obj.get("color").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -1717,14 +2007,15 @@ fn handle_style(runtime: &AppRuntime, ai_actor: Actor, args: &Value) -> Value {
 
     let snap = runtime.snapshot().state;
     let mut cmds: Vec<Command> = Vec::new();
+    let mut style_notes: Vec<String> = Vec::new();
     for item in &items {
-        if let Err(e) = build_style_commands_for_clip(&snap, item, &mut cmds) {
+        if let Err(e) = build_style_commands_for_clip(&snap, item, &mut cmds, &mut style_notes) {
             return tool_text_err(e);
         }
     }
     if cmds.is_empty() {
         return tool_text_err(
-            "no style fields supplied (pass transform, color, filter, audio, speed, transition, chroma_key, crop_mask, text, effect, or keyframe)",
+            "no style fields supplied (pass transform, color, hsl, filter, audio, speed, speed_ramp, transition, chroma_key, crop_mask, text, effect, or keyframe)",
         );
     }
 
@@ -1737,7 +2028,19 @@ fn handle_style(runtime: &AppRuntime, ai_actor: Actor, args: &Value) -> Value {
         }
     };
     match runtime.dispatch(ai_actor, cmd) {
-        Ok(res) => tool_text_ok(compact_receipt(&res)),
+        Ok(res) => {
+            let mut receipt = compact_receipt(&res);
+            if !style_notes.is_empty() {
+                if let Some(arr) = receipt.get_mut("warnings").and_then(|w| w.as_array_mut()) {
+                    for n in style_notes {
+                        arr.push(json!(n));
+                    }
+                } else {
+                    receipt["warnings"] = json!(style_notes);
+                }
+            }
+            tool_text_ok(receipt)
+        }
         Err(e) => tool_text_err(e.to_string()),
     }
 }
@@ -1950,8 +2253,30 @@ async fn handle_media_project(runtime: &AppRuntime, ai_actor: Actor, args: &Valu
                 Err(e) => tool_text_err(e.to_string()),
             }
         }
+        "export" => {
+            let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+                return tool_text_err("missing required field: path (output .mp4 file path)");
+            };
+            let width = args.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let height = args.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let fps = args.get("fps").and_then(|v| v.as_f64());
+            let crf = args.get("crf").and_then(|v| v.as_u64()).map(|n| n as u8);
+            match runtime
+                .request_frontend_export(path.to_string(), width, height, fps, crf)
+                .await
+            {
+                Ok(done) => tool_text_ok(json!({
+                    "ok": true,
+                    "exported": done.output_path,
+                    "size_bytes": done.size_bytes,
+                    "frames_written": done.frames_written,
+                    "encoder": done.encoder
+                })),
+                Err(e) => tool_text_err(e),
+            }
+        }
         other => tool_text_err(format!(
-            "unknown media_project action '{}'. Use: import, remove_asset, save, load, new_project, rename",
+            "unknown media_project action '{}'. Use: import, remove_asset, save, load, new_project, rename, export",
             other
         )),
     }
@@ -2090,7 +2415,7 @@ mod tests {
         let tools = list.result.unwrap();
         assert_eq!(tools["tools"].as_array().unwrap().len(), 5);
         let schema_bytes = serde_json::to_string(&tools).unwrap().len();
-        assert!(schema_bytes < 4800, "Schema too large: {} bytes", schema_bytes);
+        assert!(schema_bytes < 5600, "Schema too large: {} bytes", schema_bytes);
 
         let add_txt = handle_mcp_request(
             &rt,
@@ -2241,6 +2566,7 @@ mod tests {
             proxy_path: None,
             proxy_ready: true,
             waveform_peaks: vec![0.1; 240],
+            beat_times: vec![],
         };
         rt.dispatch(Actor::Human, Command::RegisterAsset { asset })
             .unwrap();
@@ -2324,6 +2650,7 @@ mod tests {
             proxy_path: Some("proxy.mp4".into()),
             proxy_ready: true,
             waveform_peaks: vec![0.5; 240],
+            beat_times: vec![],
         };
         rt.dispatch(Actor::Human, Command::RegisterAsset { asset })
             .unwrap();
@@ -2377,5 +2704,49 @@ mod tests {
         .await;
         assert_eq!(bad_ef["isError"], true);
         assert!(bad_ef["content"][0]["text"].as_str().unwrap().contains("bloom"));
+
+        // Adjustment layer, built-in SFX synthesizer, and percentage HSL auto-normalization
+        let adj_res = execute_mcp_tool(
+            &rt,
+            "timeline",
+            json!({
+                "ops": [
+                    { "op": "add_adjustment", "name": "Master Look", "start_sec": 0.0, "duration_sec": 6.0 },
+                    { "op": "add_sfx", "sfx_id": "sub_drop", "start_sec": 1.2, "volume": 0.85 }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(adj_res["isError"], false);
+
+        let adj_id = rt
+            .snapshot()
+            .state
+            .clips
+            .iter()
+            .find(|c| matches!(c.kind, ClipKind::Adjustment {}))
+            .unwrap()
+            .id
+            .clone();
+
+        let grade_adj = execute_mcp_tool(
+            &rt,
+            "style",
+            json!({
+                "clip_id": adj_id,
+                "color": {
+                    "lift": [-0.04, 0.01, 0.05],
+                    "gain": [0.06, 0.02, -0.04],
+                    "luma_curve": [0.03, 0.22, 0.50, 0.78, 0.98],
+                    "hsl": { "orange": { "sat": 30.0, "lum": 10.0 } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(grade_adj["isError"], false);
+        let grade_txt = grade_adj["content"][0]["text"].as_str().unwrap();
+        assert!(grade_txt.contains("auto-normalized"));
+        let adj_clip = rt.snapshot().state.clip_by_id(&adj_id).unwrap().clone();
+        assert!((adj_clip.color.hsl.orange.sat - 0.30).abs() < 0.001);
     }
 }

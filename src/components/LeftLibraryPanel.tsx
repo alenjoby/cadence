@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Aperture,
   FilmStrip,
@@ -9,40 +9,93 @@ import {
   Plus,
   Shuffle,
   Sliders,
+  SpeakerHigh,
+  Stack,
   TextT,
   Trash,
 } from "@phosphor-icons/react";
-import { thumbUrl } from "../api";
+import { fetchBuiltinSfx, thumbUrl } from "../api";
 import { EFFECT_CATALOG } from "../engine/effectsCatalog";
 import { BUILTIN_LUTS } from "../engine/lutParser";
 import { TRANSITION_PRESETS } from "../engine/transitions";
 import { useStudioStore, type LeftBinTab } from "../store/useStudioStore";
+import type { BuiltinSfxInfo } from "../types";
 import { InfoTip } from "./InfoTip";
 
-const TITLE_PRESETS = [
+const TITLE_PRESETS: {
+  name: string;
+  content: string;
+  subtitle?: string | null;
+  templateId?: string | null;
+  accentColor?: string | null;
+  letterSpacing?: number | null;
+  animation: string;
+  fontSize: number;
+  bgColor: string | null;
+  description: string;
+}[] = [
+  {
+    name: "Cinema Lower Third",
+    content: "MIDNIGHT RUN",
+    subtitle: "SHOT ON 35MM // TOKYO",
+    templateId: "cinema_lower_third",
+    accentColor: "#F5C77A",
+    animation: "none",
+    fontSize: 44,
+    bgColor: null,
+    description: "Animated vertical accent bar with bold headline and tracked uppercase subtitle.",
+  },
+  {
+    name: "Editorial Split Rule",
+    content: "SOLITUDE",
+    subtitle: "DIRECTED BY CADENCE STUDIO",
+    templateId: "editorial_split",
+    accentColor: "#A7E8B5",
+    animation: "none",
+    fontSize: 54,
+    bgColor: null,
+    description: "Wide-tracked headline over an expanding hairline divider and subtle subtitle.",
+  },
+  {
+    name: "Minimal Chapter Card",
+    content: "THE ASCENT",
+    subtitle: "CHAPTER 01",
+    templateId: "minimal_chapter",
+    accentColor: "#A89EE8",
+    animation: "none",
+    fontSize: 58,
+    bgColor: null,
+    description: "Fine tracked eyebrow label above a clean light-weight cinematic title.",
+  },
+  {
+    name: "Glass Studio Badge",
+    content: "CADENCE LAB",
+    subtitle: "EDITION 2026",
+    templateId: "glass_badge",
+    accentColor: "#F5C77A",
+    animation: "none",
+    fontSize: 42,
+    bgColor: "rgba(12,15,22,0.78)",
+    description: "Dark translucent rounded pill bordered in hairline accent stroke.",
+  },
+  {
+    name: "Corner Frame Brackets",
+    content: "APEX SERIES",
+    subtitle: "FULL FRAME 4K",
+    templateId: "accent_bracket",
+    accentColor: "#00E5FF",
+    animation: "none",
+    fontSize: 46,
+    bgColor: null,
+    description: "Architectural corner viewfinder brackets framing crisp dual-line typography.",
+  },
   {
     name: "Editorial Serif",
     content: "QUIET MORNING",
     animation: "editorial_fade",
     fontSize: 48,
     bgColor: null,
-    description: "Refined light-weight wide-tracked serif title with soft shadow for film openings.",
-  },
-  {
-    name: "Cinema Chapter",
-    content: "CHAPTER ONE",
-    animation: "cinematic_tracking",
-    fontSize: 50,
-    bgColor: null,
-    description: "Slowly expanding letter spacing with theatrical fade-in.",
-  },
-  {
-    name: "Frosted Pill",
-    content: "Kyoto, 06:40 AM",
-    animation: "slide_up",
-    fontSize: 38,
-    bgColor: "rgba(18,20,25,0.72)",
-    description: "Clean matte lower-third badge for locations, dates, and speaker names.",
+    description: "Refined light-weight wide-tracked title with soft shadow for film openings.",
   },
   {
     name: "Karaoke Captions",
@@ -59,22 +112,6 @@ const TITLE_PRESETS = [
     fontSize: 58,
     bgColor: null,
     description: "Staggers every word with a spring entrance for reels and shorts.",
-  },
-  {
-    name: "Typewriter Note",
-    content: "DAY 04 // LOCATION",
-    animation: "typewriter",
-    fontSize: 42,
-    bgColor: null,
-    description: "Character-by-character typewriter reveal for documentary notes.",
-  },
-  {
-    name: "Glitch Signal",
-    content: "SIGNAL LOST",
-    animation: "glitch_text",
-    fontSize: 64,
-    bgColor: null,
-    description: "Splits typography into animated chromatic offset layers.",
   },
 ];
 
@@ -93,12 +130,21 @@ export const LeftLibraryPanel: React.FC = () => {
   const removeAsset = useStudioStore((s) => s.removeAsset);
   const addAssetAtPlayhead = useStudioStore((s) => s.addAssetAtPlayhead);
   const addEffectPreset = useStudioStore((s) => s.addEffectPreset);
+  const addAdjustmentLayer = useStudioStore((s) => s.addAdjustmentLayer);
+  const addSfxPreset = useStudioStore((s) => s.addSfxPreset);
   const addTextPreset = useStudioStore((s) => s.addTextPreset);
   const dispatch = useStudioStore((s) => s.dispatch);
   const notify = useStudioStore((s) => s.notify);
 
   const [query, setQuery] = useState("");
   const [filterCat, setFilterCat] = useState<string>("All");
+  const [sfxList, setSfxList] = useState<BuiltinSfxInfo[]>([]);
+
+  useEffect(() => {
+    fetchBuiltinSfx().then((list) => {
+      if (list.length > 0) setSfxList(list);
+    });
+  }, []);
   const assets = envelope?.state.assets ?? [];
   const selectedClipId = envelope?.state.selected_clip_id;
   const selectedClip = selectedClipId
@@ -139,17 +185,29 @@ export const LeftLibraryPanel: React.FC = () => {
     );
   }, [query]);
 
+  const filteredSfx = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return sfxList;
+    return sfxList.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q),
+    );
+  }, [sfxList, query]);
+
   const tabs: { id: LeftBinTab; label: string; icon: React.ReactNode }[] = [
     { id: "media", label: "Media", icon: <FilmStrip size={12} /> },
-    { id: "filters", label: "Filters", icon: <Palette size={12} /> },
-    { id: "effects", label: "Effects", icon: <Sliders size={12} /> },
-    { id: "titles", label: "Titles", icon: <TextT size={12} /> },
+    { id: "filters", label: "LUTs", icon: <Palette size={12} /> },
+    { id: "effects", label: "FX", icon: <Sliders size={12} /> },
+    { id: "sfx", label: "SFX", icon: <SpeakerHigh size={12} /> },
+    { id: "titles", label: "Text", icon: <TextT size={12} /> },
     { id: "transitions", label: "Trans", icon: <Shuffle size={12} /> },
   ];
 
   const applyFilterToSelected = (lutId: string | null, label: string) => {
-    if (!selectedClip || selectedClip.kind.type !== "media") {
-      notify("Select a video or image clip on the timeline first to apply a filter.");
+    if (!selectedClip || (selectedClip.kind.type !== "media" && selectedClip.kind.type !== "adjustment")) {
+      notify("Select a video, image, or adjustment clip on the timeline first to apply a filter.");
       return;
     }
     dispatch({
@@ -183,9 +241,9 @@ export const LeftLibraryPanel: React.FC = () => {
 
   return (
     <aside className="w-[248px] xl:w-[276px] shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] flex flex-col min-h-0 select-none">
-      {/* 5-Tab Strip with Soft Lavender Active Underline */}
+      {/* 6-Tab Strip with Soft Lavender Active Underline */}
       <div className="border-b border-[var(--border-subtle)] shrink-0">
-        <div className="grid grid-cols-5 h-10 px-1">
+        <div className="grid grid-cols-6 h-11 px-1">
           {tabs.map((t) => {
             const active = leftBinTab === t.id;
             return (
@@ -196,7 +254,7 @@ export const LeftLibraryPanel: React.FC = () => {
                   setLeftBinTab(t.id);
                   setQuery("");
                 }}
-                className={`text-[11px] font-medium flex items-center justify-center gap-1 border-b-2 transition-colors ${
+                className={`text-[10px] font-medium flex flex-col items-center justify-center gap-0.5 border-b-2 transition-colors ${
                   active
                     ? "border-[var(--lavender)] text-[var(--text-primary)]"
                     : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
@@ -437,7 +495,36 @@ export const LeftLibraryPanel: React.FC = () => {
 
         {leftBinTab === "effects" && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            {/* Master Adjustment Layer Card */}
+            <div className="p-2.5 rounded-[10px] bg-[var(--accent-soft)]/50 border border-[var(--accent-border)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-7 h-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+                  <Stack size={14} />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1">
+                    <span className="text-[11.5px] font-semibold text-[var(--text-primary)] truncate">
+                      Adjustment Layer
+                    </span>
+                    <InfoTip
+                      title="Global Adjustment Layer"
+                      description="Grades, LUTs, Color Wheels, Luma Curve, and Lightroom Masks placed on an Adjustment Layer apply uniformly across all video clips below."
+                      size={11}
+                    />
+                  </div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Global Grade Span</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => addAdjustmentLayer()}
+                className="h-7 px-2.5 rounded-[7px] bg-[var(--accent)] text-[#111E16] hover:brightness-110 text-[11px] font-semibold transition-all shrink-0"
+              >
+                + Add
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
               <span className="text-[11px] font-medium text-[var(--text-secondary)]">
                 GPU Shader FX ({filteredEffects.length})
               </span>
@@ -487,6 +574,60 @@ export const LeftLibraryPanel: React.FC = () => {
           </div>
         )}
 
+        {leftBinTab === "sfx" && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                Studio Sound FX ({filteredSfx.length})
+              </span>
+              <InfoTip
+                title="Built-In Synthesized Sound Design"
+                description="44.1kHz stereo whooshes, trailer risers, sub drops, and camera shutters. Click Add to place at the playhead or drag directly onto any timeline spot."
+                size={12}
+              />
+            </div>
+
+            {filteredSfx.map((sfx) => (
+              <div
+                key={sfx.id}
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.setData(
+                    "application/x-cadence-sfx",
+                    JSON.stringify({ id: sfx.id, name: sfx.name }),
+                  );
+                  e.dataTransfer.effectAllowed = "copy";
+                }}
+                className="flex items-center justify-between gap-2 p-2.5 rounded-[10px] bg-[var(--bg-base)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] cursor-grab active:cursor-grabbing transition-colors"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-7 h-7 rounded-[8px] bg-[#6E9B80]/20 text-[#A7E8B5] flex items-center justify-center shrink-0">
+                    <SpeakerHigh size={14} />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1">
+                      <span className="text-[11.5px] font-medium text-[var(--text-primary)] truncate">
+                        {sfx.name}
+                      </span>
+                      <InfoTip title={sfx.name} description={sfx.description} size={11} />
+                    </div>
+                    <div className="text-[10px] text-[var(--text-muted)] font-mono">
+                      {sfx.category} · {sfx.duration_sec.toFixed(2)}s
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => addSfxPreset(sfx.id, sfx.name)}
+                  className="h-7 px-2.5 rounded-[7px] bg-[var(--bg-elevated)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] transition-colors shrink-0"
+                >
+                  Add
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         {leftBinTab === "titles" && (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -521,6 +662,10 @@ export const LeftLibraryPanel: React.FC = () => {
                   onClick={() =>
                     addTextPreset({
                       content: preset.content,
+                      subtitle: preset.subtitle ?? null,
+                      templateId: preset.templateId ?? null,
+                      accentColor: preset.accentColor ?? null,
+                      letterSpacing: preset.letterSpacing ?? null,
                       animation: preset.animation,
                       fontSize: preset.fontSize,
                       bgColor: preset.bgColor,

@@ -51,6 +51,8 @@ pub struct MediaAsset {
     pub proxy_ready: bool,
     #[serde(default)]
     pub waveform_peaks: Vec<f32>,
+    #[serde(default)]
+    pub beat_times: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -98,6 +100,8 @@ pub struct Transform {
     pub opacity: f64,
     #[serde(default = "default_blend")]
     pub blend_mode: String,
+    #[serde(default)]
+    pub motion_blur: f64,
 }
 
 fn default_one() -> f64 {
@@ -119,6 +123,7 @@ impl Default for Transform {
             flip_v: false,
             opacity: 1.0,
             blend_mode: "normal".to_string(),
+            motion_blur: 0.0,
         }
     }
 }
@@ -193,6 +198,18 @@ pub struct ColorGrade {
     pub lut_intensity: f64,
     #[serde(default)]
     pub hsl: HslMixer,
+    #[serde(default)]
+    pub lift: [f64; 3],
+    #[serde(default)]
+    pub gamma: [f64; 3],
+    #[serde(default)]
+    pub gain: [f64; 3],
+    #[serde(default = "default_luma_curve")]
+    pub luma_curve: [f64; 5],
+}
+
+pub fn default_luma_curve() -> [f64; 5] {
+    [0.0, 0.25, 0.5, 0.75, 1.0]
 }
 
 impl Default for ColorGrade {
@@ -217,6 +234,10 @@ impl Default for ColorGrade {
             lut_path: None,
             lut_intensity: 1.0,
             hsl: HslMixer::default(),
+            lift: [0.0, 0.0, 0.0],
+            gamma: [0.0, 0.0, 0.0],
+            gain: [0.0, 0.0, 0.0],
+            luma_curve: default_luma_curve(),
         }
     }
 }
@@ -444,6 +465,45 @@ fn default_easing() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct SpeedPoint {
+    pub time_norm: f64,
+    pub speed: f64,
+}
+
+pub fn average_ramp_speed(points: &[SpeedPoint], fallback: f64) -> f64 {
+    if points.is_empty() {
+        return fallback.clamp(0.1, 10.0);
+    }
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.time_norm.total_cmp(&b.time_norm));
+    if sorted.len() == 1 {
+        return sorted[0].speed.clamp(0.1, 10.0);
+    }
+    let mut area = 0.0;
+    if sorted[0].time_norm > 0.0 {
+        area += sorted[0].time_norm * sorted[0].speed.clamp(0.1, 10.0);
+    }
+    for w in sorted.windows(2) {
+        let dt = (w[1].time_norm - w[0].time_norm).max(0.0);
+        let s0 = w[0].speed.clamp(0.1, 10.0);
+        let s1 = w[1].speed.clamp(0.1, 10.0);
+        area += dt * 0.5 * (s0 + s1);
+    }
+    let last = &sorted[sorted.len() - 1];
+    if last.time_norm < 1.0 {
+        area += (1.0 - last.time_norm) * last.speed.clamp(0.1, 10.0);
+    }
+    area.clamp(0.1, 10.0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct DuckRegion {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub gain: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClipKind {
     Media {
@@ -453,6 +513,8 @@ pub enum ClipKind {
         #[serde(default = "default_one")]
         speed: f64,
         #[serde(default)]
+        speed_points: Vec<SpeedPoint>,
+        #[serde(default)]
         reversed: bool,
         #[serde(default = "default_one")]
         volume: f64,
@@ -460,9 +522,25 @@ pub enum ClipKind {
         fade_in_sec: f64,
         #[serde(default)]
         fade_out_sec: f64,
+        #[serde(default)]
+        eq_low_db: f64,
+        #[serde(default)]
+        eq_mid_db: f64,
+        #[serde(default)]
+        eq_high_db: f64,
+        #[serde(default)]
+        duck_regions: Vec<DuckRegion>,
     },
     Text {
         content: String,
+        #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default)]
+        template_id: Option<String>,
+        #[serde(default)]
+        accent_color: Option<String>,
+        #[serde(default)]
+        letter_spacing: Option<f64>,
         #[serde(default = "default_font_family")]
         font_family: String,
         #[serde(default = "default_font_size")]
@@ -485,6 +563,7 @@ pub enum ClipKind {
         #[serde(default)]
         params: BTreeMap<String, f64>,
     },
+    Adjustment {},
 }
 
 fn default_font_family() -> String {

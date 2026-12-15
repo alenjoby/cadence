@@ -235,6 +235,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ mediaPool }) => {
                 <div className="text-[var(--text-primary)] truncate mt-0.5">{result.output_path}</div>
                 <div className="text-[var(--text-secondary)] mt-0.5 font-mono tabular-nums">
                   {(result.size_bytes / (1024 * 1024)).toFixed(2)} MB · {result.frames_written} frames
+                  {result.encoder ? ` · ${result.encoder}` : ""}
                 </div>
               </div>
             </div>

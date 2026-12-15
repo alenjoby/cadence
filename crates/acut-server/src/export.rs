@@ -1,11 +1,47 @@
-use acut_core::{ClipKind, MediaKind, ProjectState};
+use acut_core::{average_ramp_speed, ClipKind, MediaKind, ProjectState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
+
+fn detect_best_h264_encoder() -> &'static str {
+    static ENCODER: OnceLock<&'static str> = OnceLock::new();
+    ENCODER.get_or_init(|| {
+        for &candidate in &["h264_nvenc", "h264_qsv", "h264_amf"] {
+            let ok = ProcessCommand::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=256x144:r=15",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    candidate,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return candidate;
+            }
+        }
+        "libx264"
+    })
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartExportRequest {
@@ -20,7 +56,7 @@ pub struct StartExportRequest {
     pub crf: Option<u8>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartExportResponse {
     pub job_id: String,
     pub output_path: String,
@@ -29,19 +65,23 @@ pub struct StartExportResponse {
     pub fps: f64,
     pub total_frames: u64,
     pub duration_sec: f64,
+    pub encoder: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinishExportResponse {
     pub output_path: String,
     pub size_bytes: u64,
     pub frames_written: u64,
+    #[serde(default)]
+    pub encoder: String,
 }
 
 struct ActiveExportJob {
     output_path: PathBuf,
     expected_frame_bytes: usize,
     frames_written: u64,
+    encoder: String,
     child: Child,
     stdin: Option<ChildStdin>,
     stderr_reader: Option<std::thread::JoinHandle<String>>,
@@ -124,10 +164,15 @@ impl ExportManager {
                 asset_id,
                 source_start_sec,
                 speed,
+                speed_points,
                 reversed,
                 volume,
                 fade_in_sec,
                 fade_out_sec,
+                eq_low_db,
+                eq_mid_db,
+                eq_high_db,
+                duck_regions,
             } = &clip.kind
             {
                 if *volume <= 0.01 {
@@ -143,7 +188,7 @@ impl ExportManager {
                     continue;
                 }
 
-                let spd = speed.clamp(0.1, 10.0);
+                let spd = average_ramp_speed(speed_points, *speed).clamp(0.1, 10.0);
                 let src_dur = (clip.duration_sec * spd).max(0.1);
                 if *source_start_sec > 0.01 {
                     args.push("-ss".into());
@@ -164,8 +209,33 @@ impl ExportManager {
                 if (spd - 1.0).abs() > 0.02 {
                     steps.extend(atempo_chain(spd));
                 }
+                if eq_low_db.abs() > 0.05 {
+                    steps.push(format!("bass=g={:.2}:f=120:w=0.6", eq_low_db.clamp(-15.0, 15.0)));
+                }
+                if eq_mid_db.abs() > 0.05 {
+                    steps.push(format!(
+                        "equalizer=f=1000:t=q:w=1.0:g={:.2}",
+                        eq_mid_db.clamp(-15.0, 15.0)
+                    ));
+                }
+                if eq_high_db.abs() > 0.05 {
+                    steps.push(format!(
+                        "treble=g={:.2}:f=6000:w=0.6",
+                        eq_high_db.clamp(-15.0, 15.0)
+                    ));
+                }
                 if (*volume - 1.0).abs() > 0.02 {
                     steps.push(format!("volume={:.3}", volume.clamp(0.0, 2.0)));
+                }
+                for dr in duck_regions {
+                    if dr.end_sec > dr.start_sec + 0.02 && (dr.gain - 1.0).abs() > 0.01 {
+                        steps.push(format!(
+                            "volume={:.3}:enable='between(t,{:.3},{:.3})'",
+                            dr.gain.clamp(0.0, 1.0),
+                            dr.start_sec.max(0.0),
+                            dr.end_sec.max(0.0)
+                        ));
+                    }
                 }
                 if *fade_in_sec > 0.03 {
                     let fi = fade_in_sec.min(clip.duration_sec * 0.5);
@@ -225,13 +295,56 @@ impl ExportManager {
             args.push("-an".into());
         }
 
+        let chosen_enc = if width >= 256 && height >= 144 {
+            detect_best_h264_encoder()
+        } else {
+            "libx264"
+        };
+
+        args.push("-c:v".into());
+        args.push(chosen_enc.into());
+        match chosen_enc {
+            "h264_nvenc" => {
+                args.extend([
+                    "-preset".into(),
+                    "p4".into(),
+                    "-rc".into(),
+                    "vbr".into(),
+                    "-cq".into(),
+                    crf.to_string(),
+                ]);
+            }
+            "h264_qsv" => {
+                args.extend([
+                    "-preset".into(),
+                    "veryfast".into(),
+                    "-global_quality".into(),
+                    crf.to_string(),
+                ]);
+            }
+            "h264_amf" => {
+                args.extend([
+                    "-quality".into(),
+                    "balanced".into(),
+                    "-rc".into(),
+                    "cqp".into(),
+                    "-qp_i".into(),
+                    crf.to_string(),
+                    "-qp_p".into(),
+                    crf.to_string(),
+                ]);
+            }
+            _ => {
+                args.extend([
+                    "-preset".into(),
+                    "veryfast".into(),
+                    "-crf".into(),
+                    crf.to_string(),
+                ]);
+            }
+        }
+
         args.extend([
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "veryfast".into(),
-            "-crf".into(),
-            crf.to_string(),
             "-pix_fmt".into(),
             "yuv420p".into(),
             "-t".into(),
@@ -282,6 +395,7 @@ impl ExportManager {
                 output_path,
                 expected_frame_bytes,
                 frames_written: 0,
+                encoder: chosen_enc.to_string(),
                 child,
                 stdin: Some(stdin),
                 stderr_reader,
@@ -296,6 +410,7 @@ impl ExportManager {
             fps,
             total_frames,
             duration_sec,
+            encoder: chosen_enc.to_string(),
         })
     }
 
@@ -354,6 +469,7 @@ impl ExportManager {
             output_path: job.output_path.to_string_lossy().to_string(),
             size_bytes: meta.len(),
             frames_written: job.frames_written,
+            encoder: job.encoder,
         })
     }
 
@@ -398,6 +514,10 @@ mod tests {
             duration_sec: 1.0,
             kind: ClipKind::Text {
                 content: "Cadence".into(),
+                subtitle: None,
+                template_id: None,
+                accent_color: None,
+                letter_spacing: None,
                 font_family: "Inter".into(),
                 font_size: 48.0,
                 color: "#FFFFFF".into(),

@@ -180,6 +180,26 @@ fn main() {
                                 }),
                             );
                         }
+                        EngineEvent::ExportProjectRequest {
+                            request_id,
+                            output_path,
+                            width,
+                            height,
+                            fps,
+                            crf,
+                        } => {
+                            let _ = app_handle.emit(
+                                "acut://export-project-request",
+                                serde_json::json!({
+                                    "request_id": request_id,
+                                    "output_path": output_path,
+                                    "width": width,
+                                    "height": height,
+                                    "fps": fps,
+                                    "crf": crf
+                                }),
+                            );
+                        }
                         EngineEvent::AiProgress {
                             phase,
                             message,

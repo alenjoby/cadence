@@ -12,6 +12,8 @@ import {
   Stack,
   TextT,
 } from "@phosphor-icons/react";
+import { addBuiltinSfxToTimeline } from "../api";
+import { evaluateInstantClipSpeed } from "../engine/mediaPool";
 import { playheadClock } from "../engine/playheadClock";
 import { useStudioStore } from "../store/useStudioStore";
 import type { Clip, MediaAsset, Track } from "../types";
@@ -119,6 +121,7 @@ function trackIcon(kind: Track["kind"]): React.ReactNode {
 
 function clipColors(clip: Clip): { fill: string; accent: string; text: string } {
   if (clip.kind.type === "text") return { fill: "#BA927C", accent: "#A7E8B5", text: "#1D130E" };
+  if (clip.kind.type === "adjustment") return { fill: "#D0A65E", accent: "#FFF1C9", text: "#1F1607" };
   if (clip.kind.type === "effect") return { fill: "#9387BD", accent: "#A89EE8", text: "#14111E" };
   return { fill: "#7594B4", accent: "#A7E8B5", text: "#101720" };
 }
@@ -130,6 +133,9 @@ function canMoveClipToTrack(
 ): boolean {
   if (targetTrack.locked) return false;
   if (clip.kind.type === "text") return targetTrack.kind === "text";
+  if (clip.kind.type === "adjustment") {
+    return targetTrack.kind === "effect" || targetTrack.kind === "overlay";
+  }
   if (clip.kind.type === "effect") return targetTrack.kind === "effect";
   if (asset?.kind === "audio") return targetTrack.kind === "audio";
   return targetTrack.kind === "video" || targetTrack.kind === "overlay" || targetTrack.kind === "audio";
@@ -151,6 +157,9 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
   const envelope = useStudioStore((s) => s.envelope);
   const isPlaying = useStudioStore((s) => s.isPlaying);
   const beatMarkers = useStudioStore((s) => s.beatMarkers);
+  const showBeatMarkers = useStudioStore((s) => s.showBeatMarkers);
+  const setShowBeatMarkers = useStudioStore((s) => s.setShowBeatMarkers);
+  const setEnvelope = useStudioStore((s) => s.setEnvelope);
   const liveAiStatus = useStudioStore((s) => s.liveAiStatus);
   const dispatch = useStudioStore((s) => s.dispatch);
   const setMediaInspectorTab = useStudioStore((s) => s.setMediaInspectorTab);
@@ -173,6 +182,28 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
 
   const state = envelope?.state;
   const pxPerSec = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, state?.zoom_px_per_sec || 72));
+
+  const effectiveBeatMarkers = useMemo(() => {
+    if (!showBeatMarkers) return [];
+    if (beatMarkers.length > 0) return beatMarkers;
+    if (!state) return [];
+    const assetById = new Map(state.assets.map((a) => [a.id, a]));
+    const pts: number[] = [];
+    for (const c of state.clips) {
+      if (c.kind.type !== "media") continue;
+      const a = assetById.get(c.kind.asset_id);
+      if (!a || a.kind !== "audio" || !a.beat_times || a.beat_times.length === 0) continue;
+      const spd = Math.max(0.1, Math.min(10, c.kind.speed || 1));
+      const srcStart = c.kind.source_start_sec || 0;
+      const srcEnd = srcStart + c.duration_sec * spd;
+      for (const b of a.beat_times) {
+        if (b >= srcStart && b <= srcEnd) {
+          pts.push(c.start_sec + (b - srcStart) / spd);
+        }
+      }
+    }
+    return pts.sort((a, b) => a - b);
+  }, [showBeatMarkers, beatMarkers, state]);
 
   const totalDuration = useMemo(() => {
     if (!state) return 30;
@@ -212,7 +243,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
 
   const getSnapTargets = useCallback(
     (excludeClipId?: string): number[] => {
-      const targets = [0, playheadSecRef.current, ...beatMarkers];
+      const targets = [0, playheadSecRef.current, ...effectiveBeatMarkers];
       if (!state) return targets;
       for (const c of state.clips) {
         if (c.id === excludeClipId) continue;
@@ -220,7 +251,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       }
       return targets;
     },
-    [state, beatMarkers],
+    [state, effectiveBeatMarkers],
   );
 
   const snapTime = useCallback(
@@ -413,6 +444,36 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
             ctx.fillRect(px, y + h - bh - 4, 1.8, bh);
           }
         }
+        // Subtle amber ducking envelope band on music clips with auto-duck regions
+        if (clip.kind.duck_regions && clip.kind.duck_regions.length > 0) {
+          ctx.fillStyle = "rgba(245, 199, 122, 0.25)";
+          for (const d of clip.kind.duck_regions) {
+            const dx0 = Math.max(visX, timeToX(drawStart + d.start_sec));
+            const dx1 = Math.min(visRight, timeToX(drawStart + d.end_sec));
+            if (dx1 > dx0 + 2) {
+              ctx.fillRect(dx0, y + 3, dx1 - dx0, 4);
+            }
+          }
+        }
+      }
+
+      // Draw purple Speed Ramp curve overlay on retimed clips
+      if (clip.kind.type === "media" && clip.kind.speed_points && clip.kind.speed_points.length > 0 && visW > 24) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.65)";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        const steps = 16;
+        for (let si = 0; si <= steps; si++) {
+          const frac = si / steps;
+          const sx = visX + frac * visW;
+          const spd = evaluateInstantClipSpeed(clip, frac * drawDur);
+          const sy = y + h - 4 - Math.min(1, spd / 4.0) * (h * 0.55);
+          if (si === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        ctx.restore();
       }
 
       // Clip border
@@ -439,9 +500,13 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       const label =
         clip.kind.type === "text"
           ? `T  ${clip.kind.content}`
-          : clip.kind.type === "effect"
-            ? `fx  ${clip.name}`
-            : clip.name;
+          : clip.kind.type === "adjustment"
+            ? `Adj  ${clip.name}`
+            : clip.kind.type === "effect"
+              ? `fx  ${clip.name}`
+              : clip.kind.type === "media" && clip.kind.speed_points && clip.kind.speed_points.length > 0
+                ? `${clip.name} [Ramp]`
+                : clip.name;
       ctx.fillText(label, labelX, y + h * 0.42);
 
       if (visW > 84) {
@@ -571,9 +636,9 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     }
 
     // Colored pentagonal marker pins for detected beats
-    if (beatMarkers.length > 0) {
+    if (effectiveBeatMarkers.length > 0) {
       const pinPalette = ["#A89EE8", "#A7E8B5", "#E09B7E"];
-      beatMarkers.forEach((bt, idx) => {
+      effectiveBeatMarkers.forEach((bt, idx) => {
         if (bt < viewStart - 1 || bt > viewEnd + 1) return;
         const bx = Math.round(timeToX(bt)) + 0.5;
         const pinColor = pinPalette[idx % pinPalette.length];
@@ -587,7 +652,7 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
         ctx.closePath();
         ctx.fill();
 
-        ctx.strokeStyle = "rgba(168, 158, 232, 0.14)";
+        ctx.strokeStyle = "rgba(168, 158, 232, 0.22)";
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(bx, RULER_H);
@@ -951,7 +1016,8 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
     if (
       !types.includes("application/x-cadence-transition") &&
       !types.includes("application/x-cadence-effect") &&
-      !types.includes("application/x-cadence-filter")
+      !types.includes("application/x-cadence-filter") &&
+      !types.includes("application/x-cadence-sfx")
     ) {
       return;
     }
@@ -1018,13 +1084,35 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
       return;
     }
 
+    const sfxRaw = e.dataTransfer.getData("application/x-cadence-sfx");
+    if (sfxRaw) {
+      try {
+        const { id, name } = JSON.parse(sfxRaw);
+        const startSec = Math.max(0, Math.round(xToTime(x) * 100) / 100);
+        addBuiltinSfxToTimeline({
+          sfx_id: id,
+          start_sec: startSec,
+          track_id: "track_audio_1",
+          volume: 0.9,
+        })
+          .then((next) => {
+            setEnvelope(next);
+            notify(`Added ${name} at ${startSec.toFixed(2)}s`, "success");
+          })
+          .catch((err) => notify(String(err), "error"));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     const filtRaw = e.dataTransfer.getData("application/x-cadence-filter");
     if (filtRaw) {
       try {
         const { id, label } = JSON.parse(filtRaw);
         const hit = hitTest(x, y);
-        if (!hit || hit.clip.kind.type !== "media") {
-          notify("Drop filters directly onto a video or image clip.");
+        if (!hit || (hit.clip.kind.type !== "media" && hit.clip.kind.type !== "adjustment")) {
+          notify("Drop filters directly onto a video, image, or adjustment clip.");
           return;
         }
         dispatch({
@@ -1055,10 +1143,24 @@ export const CanvasTimeline: React.FC<CanvasTimelineProps> = ({ onScrubPlayhead 
               tip="Click Fit to view the entire timeline at once."
             />
           </div>
-          {beatMarkers.length > 0 && (
-            <span className="px-2 py-0.5 rounded-[6px] bg-[var(--lavender-soft)] text-[var(--lavender)] text-[10.5px] font-mono">
-              {beatMarkers.length} markers
-            </span>
+          {effectiveBeatMarkers.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowBeatMarkers(false)}
+              title="Click to hide beat markers"
+              className="px-2 py-0.5 rounded-[6px] bg-[var(--lavender-soft)] hover:bg-[var(--lavender)]/25 text-[var(--lavender)] text-[10.5px] font-mono transition-colors"
+            >
+              {effectiveBeatMarkers.length} beats
+            </button>
+          )}
+          {!showBeatMarkers && (
+            <button
+              type="button"
+              onClick={() => setShowBeatMarkers(true)}
+              className="px-2 py-0.5 rounded-[6px] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] text-[10.5px] font-mono transition-colors"
+            >
+              Show Beats
+            </button>
           )}
         </div>
 
